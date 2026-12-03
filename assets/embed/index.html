@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <link rel="preconnect" href="https://www.twitch.tv">
+  <link rel="preconnect" href="https://player.twitch.tv">
+  <link rel="dns-prefetch" href="//static-cdn.jtvnw.net">
+  <title>Stream Player</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: #0e0e10; color-scheme: dark; }
+    body { display: flex; }
+    #player { position:relative; flex: 1; min-width: 0; height: 100%; background:#0e0e10; }
+    #player[data-loading]::after, #chat-loading {
+      display:grid; place-items:center; inset:0; position:absolute; z-index:1;
+      color:#b8b5c0; background:#0e0e10; font:14px "Segoe UI", sans-serif; pointer-events:none;
+    }
+    #player[data-loading]::after { content:attr(data-loading-label); }
+    #chat-loading { inset:0 0 41px 12px; background:#18181b; }
+    #chat-loading[hidden] { display:none; }
+    #player > .clip-frame { width: 100%; height: 100%; }
+    #chat { box-sizing:border-box; flex:none; width:clamp(246px, var(--chat-width, 320px), calc(100% - 400px)); padding-left:12px; display:flex; flex-direction:column; background:#18181b; }
+    #chat-resize { position:absolute; z-index:2; inset:0 auto 0 0; width:12px; background:#1f1f23; cursor:col-resize; touch-action:none; }
+    #chat-resize::after { content:""; position:absolute; top:50%; left:50%; width:3px; height:34px; transform:translate(-50%,-50%); border-radius:2px; background:#62626b; }
+    #chat-resize:hover::after, #chat-resize:focus-visible::after, body.chat-dragging #chat-resize::after { background:#bf94ff; }
+    #chat-resize:focus-visible { outline:1px solid #bf94ff; outline-offset:-1px; }
+    body.chat-dragging { cursor:col-resize; user-select:none; }
+    body.chat-dragging iframe { pointer-events:none; }
+    #chat[hidden] { display: none; }
+    #chat { position: relative; font: 14px "Segoe UI", sans-serif; color:#efeff1; container-type:size; }
+    #chat-tools { order:2; position:relative; flex:none; padding:6px 8px; border-top:1px solid #38383f; }
+    .chat-actions { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+    #chat-notice { margin:0; padding:8px; background:#30253c; font-size:13px; }
+    #chat button, #chat input { font: inherit; color: #efeff1; background: #303036; border: 0; border-radius: 4px; padding: 4px 8px; }
+    #chat button { cursor:pointer; }
+    #chat button:hover, #chat button[aria-expanded=true] { background:#6331ad; }
+    #chat #reload-chat { margin-inline-start:auto; display:grid; place-items:center; width:30px; height:30px; padding:0; border-radius:6px; background:transparent; color:#adadb8; }
+    #chat #reload-chat:is(:hover,:focus-visible) { background:#35353b; color:#efeff1; }
+    #seven-picker { box-sizing:border-box; position:absolute; inset:auto 7px calc(100% + 5px); z-index:1;
+      max-height:min(460px,66cqh); display:flex; flex-direction:column; overflow:hidden;
+      background:#1f1f23; border:1px solid #47474d; border-radius:10px; box-shadow:0 8px 28px #000a; }
+    #seven-picker[hidden], #seven-filters[hidden], #seven-more[hidden] { display:none; }
+    .emote-picker-header { display:flex; justify-content:space-between; align-items:center; padding:10px 12px; gap:6px; }
+    .emote-picker-header h2 { margin:0; font-size:14px; }
+    #seven-toggle { display:inline-flex; align-items:center; gap:7px; background:#3d2861; }
+    .emote-mark { flex:none; position:relative; width:16px; height:16px; box-sizing:border-box;
+      border:1.5px solid #d9beff; border-radius:50%; color:#d9beff; }
+    .emote-mark::before { content:""; position:absolute; top:4px; left:3px;
+      width:2px; height:2px; border-radius:50%; background:currentColor; box-shadow:5px 0 currentColor; }
+    .emote-mark::after { content:""; position:absolute; top:7px; left:3px; width:7px; height:3px;
+      border-bottom:1.4px solid currentColor; border-radius:50%; }
+    .emote-sources { display:flex; gap:4px; margin:4px 0 0; padding:0; list-style:none; }
+    .emote-sources li { padding:1px 5px; border-radius:4px; background:#35303e; color:#ded4ef;
+      font-size:10px; font-weight:650; }
+    .emote-sources li:first-child { background:#49346d; color:#eadcff; }
+    #seven-frequent[aria-pressed=true] { background:#6331ad; }
+    #seven-retry { margin-top:8px; }
+    #community-emotes { display:inline-flex; align-items:center; gap:5px; background:transparent; padding:3px; }
+    #community-emotes span { display:inline-block; width:29px; height:16px; border-radius:10px; background:#595963; position:relative; }
+    #community-emotes span::before { content:""; position:absolute; width:10px; height:10px; top:3px; left:3px;
+      background:#fff; border-radius:50%; }
+    #community-emotes[aria-checked=true] span { background:#9147ff; }
+    #community-emotes[aria-checked=true] span::before { left:16px; }
+    #seven-filters { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:0 12px 10px; }
+    .emote-query { position:relative; flex:1 1 158px; min-width:0; color:#adadb8; }
+    .emote-query::before, .emote-query::after { content:""; position:absolute; pointer-events:none; }
+    .emote-query::before { top:10px; left:10px; width:8px; height:8px; border:1.5px solid currentColor; border-radius:50%; }
+    .emote-query::after { top:20px; left:19px; width:6px; height:1.5px; transform:rotate(45deg); background:currentColor; }
+    #chat #seven-search { box-sizing:border-box; width:100%; min-width:0; height:34px;
+      padding:6px 9px 6px 29px; border:1px solid #53535e; border-radius:6px; background:#18181b; }
+    #seven-search::placeholder { color:#adadb8; opacity:1; }
+    #chat #seven-search:focus { border-color:#bf94ff; outline:1px solid #bf94ff; outline-offset:0; }
+    #emote-provider { min-width:0; max-width:45%; background:#303036; color:inherit; border:0; border-radius:5px; padding:6px; font:inherit; }
+    #seven-scroll { min-height:0; overflow:auto; padding:0 12px 10px; scrollbar-color:#62626b transparent; }
+    #seven-status:empty { display:none; }
+    #seven-status { display:block; margin:8px 0; color:#adadb8; font-size:12px; }
+    .emote-section + .emote-section { margin-top:10px; }
+    .emote-section h3 { margin:4px 0 6px; font-size:13px; color:#dedee3; }
+    .emote-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(48px,1fr)); gap:4px; }
+    #seven-items .emote-tile { position:relative; display:grid; place-items:center; width:100%; padding:4px 2px;
+      min-width:0; background:#29292e; border-radius:6px; overflow:hidden; }
+    #seven-items .emote-tile:hover, #seven-items .emote-tile:focus-visible { background:#523586; }
+    #seven-items img { display:block; width:100%; height:32px; object-fit:contain; }
+    #seven-items .emote-tile[data-loading] img { opacity:0; }
+    #seven-items .emote-tile[data-loading]::before { content:""; position:absolute; top:10px; width:20px; height:20px;
+      background:#44444e; border-radius:5px; }
+    .emote-code { width:100%; color:#dedee3; font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    #seven-items .emote-tile[data-failed] img { visibility:hidden; }
+    #seven-items .emote-tile[data-failed]::before { content:"…"; position:absolute; top:8px; color:#afafba; }
+    #seven-more { height:1px; }
+    #chat iframe { order:1; width: 100%; flex: 1; min-height: 0; }
+    @media (max-width: 699px) {
+      body { flex-direction: column; }
+      #player { flex:1; min-height:0; }
+      #chat { width:100%; height:48%; min-height:0; padding-left:0; }
+      #chat-resize { display:none; }
+    }
+    iframe { display: block; border: 0; color-scheme:dark; background:#0e0e10; }
+    body.chat-only :is(#player,#chat-resize) { display:none; }
+    body.chat-only #chat { width:100%; height:100%; min-height:0; padding-left:0; }
+  </style>
+  <script defer src="./chat-layout.js"></script>
+  <script defer src="./bridge.js"></script>
+</head>
+<body><div id="player"></div><aside id="chat" hidden aria-label="Чат Twitch">
+  <div id="chat-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="chat" aria-label="Ширина чата" aria-valuemin="246" aria-valuemax="640" aria-valuenow="320" title="Ширина чата · перетащите или используйте стрелки"></div>
+  <p id="chat-notice" hidden role="status"></p>
+  <div id="chat-loading" hidden role="status">Подключаем чат…</div>
+  <footer id="chat-tools">
+    <div class="chat-actions">
+      <button id="seven-toggle" type="button" title="Смайлики 7TV, BTTV и FFZ" aria-controls="seven-picker" aria-expanded="false"><span class="emote-mark" aria-hidden="true"></span>7TV и другие</button>
+      <button id="reload-chat" type="button" title="Перезагрузить чат" aria-label="Перезагрузить чат"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1.5 7M20 4v6h-6"/></svg></button>
+    </div>
+    <section id="seven-picker" hidden aria-label="Сторонние смайлики">
+      <header class="emote-picker-header">
+        <div>
+          <h2>7TV и другие</h2>
+          <ul class="emote-sources" aria-label="Наборы"><li>7TV</li><li>BTTV</li><li>FFZ</li></ul>
+        </div>
+        <button id="community-emotes" type="button" role="switch" aria-checked="true" aria-label="Сторонние смайлики">
+          <span aria-hidden="true"></span>
+        </button>
+      </header>
+      <div id="seven-filters">
+        <div class="emote-query"><input id="seven-search" type="search" placeholder="Найти смайлик" aria-label="Найти смайлик"></div>
+        <button id="seven-frequent" type="button" aria-pressed="false">Частые</button>
+        <select id="emote-provider" aria-label="Источник смайликов">
+          <option value="">Все</option><option>7TV</option><option>BTTV</option><option>FFZ</option>
+        </select>
+      </div>
+      <div id="seven-scroll">
+        <div id="seven-items">
+          <section id="channel-emotes" class="emote-section" hidden><h3>Смайлики канала</h3><div class="emote-grid"></div></section>
+          <section id="frequent-emotes" class="emote-section" hidden><h3>Часто используемые</h3><div class="emote-grid"></div></section>
+          <section id="global-emotes" class="emote-section" hidden><h3>Общие смайлики</h3><div class="emote-grid"></div></section>
+        </div>
+        <span id="seven-status" role="status"></span>
+        <div id="seven-more" aria-hidden="true" hidden></div>
+        <button id="seven-retry" type="button" hidden>Повторить загрузку</button>
+      </div>
+    </section>
+  </footer>
+</aside></body>
+</html>

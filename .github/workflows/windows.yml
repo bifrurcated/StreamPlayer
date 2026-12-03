@@ -1,0 +1,60 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      store_version:
+        description: 'Optional MSIX version, for example 1.4.30.0'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Build
+        run: cargo +stable-x86_64-pc-windows-msvc build --target x86_64-pc-windows-msvc --release --locked
+      - name: Test
+        run: cargo +stable-x86_64-pc-windows-msvc test --target x86_64-pc-windows-msvc --release --locked
+      - name: Package portable release
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = Join-Path $env:RUNNER_TEMP 'stream-player-runtime'
+          ./packaging/fetch-runtime.ps1 -Destination $runtime
+          ./packaging/package.ps1 -Target x86_64-pc-windows-msvc -ExecutablePath target/x86_64-pc-windows-msvc/release/stream-player.exe -HlsRuntimeDirectory $runtime
+      - name: Package Microsoft Store release
+        if: github.event_name == 'workflow_dispatch' && inputs.store_version != ''
+        shell: pwsh
+        env:
+          STORE_VERSION: ${{ inputs.store_version }}
+          STORE_NAME: ${{ vars.STORE_IDENTITY_NAME }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          STORE_PUBLISHER_DISPLAY: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $zip = Get-Item dist/StreamPlayer-*-windows-x64.zip
+          ./packaging/store/package.ps1 -PortableZip $zip.FullName -IdentityName $env:STORE_NAME -Publisher $env:STORE_PUBLISHER -PublisherDisplayName $env:STORE_PUBLISHER_DISPLAY -StoreVersion $env:STORE_VERSION
+      - name: Save release packages
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stream-player-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.msix
+          if-no-files-found: error
+          compression-level: 0

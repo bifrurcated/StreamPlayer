@@ -1,0 +1,1305 @@
+mod browse;
+mod channel_media;
+mod chat_recovery;
+mod drops;
+mod emotes;
+mod icons;
+mod interface;
+mod multistream;
+mod replay;
+use crate::{
+    artwork::Artwork,
+    edge_login::EdgeProfile,
+    native::VideoWindow,
+    playback::{HlsPlayer, Playback},
+    preferences::{Engine, Minimize, Preferences},
+    services::{
+        AccountProfile, Channel, ChannelPanels, ChannelWeek, ChatMessage, Clip, ClipPage, Emote,
+        EmoteSet, ProfileLink, Services, Video, VideoPage, WebAuthorization,
+    },
+    twitch_page::TwitchPage,
+    web_player::{AccountView, PlayerEvent, Quality, WebPlayer},
+};
+use anyhow::{Context, Result};
+use channel_media::{ChannelMedia, ClipFilter};
+use chat_recovery::ChatRecovery;
+use eframe::egui;
+use emotes::{EmoteCatalog, Provider};
+use std::rc::Rc;
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+
+type Reply<T> = std::result::Result<T, String>;
+fn reply<T>(r: Result<T>) -> Reply<T> {
+    r.map_err(|e| format!("{e:#}"))
+}
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Page {
+    #[default]
+    Home,
+    Following,
+    Search,
+    Categories,
+    Category,
+    Watch,
+    Channel,
+    Clip,
+    Account,
+    Settings,
+    Drops,
+}
+#[derive(Clone, PartialEq)]
+enum Source {
+    Live,
+    Video(String),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ChannelTab {
+    #[default]
+    Home,
+    About,
+    Clips,
+    Schedule,
+    Videos,
+    Chat,
+}
+
+fn duration_ms(video: &Video) -> i64 {
+    video
+        .duration_secs
+        .saturating_mul(1000)
+        .min(i64::MAX as u64) as i64
+}
+
+#[derive(Debug, PartialEq)]
+enum SeekTarget {
+    Position(i64),
+    Live,
+}
+
+fn relative_target(position_ms: i64, seconds: i64, end_ms: i64, live_archive: bool) -> SeekTarget {
+    let next = position_ms.saturating_add(seconds.saturating_mul(1000));
+    if seconds > 0 && next >= end_ms && live_archive {
+        SeekTarget::Live
+    } else {
+        SeekTarget::Position(next.clamp(0, end_ms))
+    }
+}
+
+enum Event {
+    SharedStreams(u64, Reply<Vec<crate::services::discovery::ChannelCard>>),
+    Categories(
+        browse::CategoryFeed,
+        u64,
+        Reply<crate::services::discovery::CategoryPage>,
+    ),
+    Replay(u64, Reply<crate::services::ReplayPage>),
+    Browse(
+        browse::FeedKind,
+        u64,
+        Reply<crate::services::discovery::CardPage>,
+    ),
+    Channel(u64, Reply<Channel>),
+    ChannelPanels(u64, Reply<ChannelPanels>),
+    ChannelSocialLinks(u64, Vec<ProfileLink>),
+    ViewerCount(u64, Reply<Option<u64>>),
+    Videos(u64, Reply<VideoPage>),
+    Followers(u64, Option<u64>),
+    Clips(u64, ClipFilter, Reply<ClipPage>),
+    ClipHistory(u64, Reply<(time::OffsetDateTime, Vec<Clip>)>),
+    OldestClips(u64, Reply<Vec<Clip>>),
+    Schedule(u64, time::Date, Reply<ChannelWeek>),
+    Rewind(u64, Reply<Option<Video>>),
+    EmotePage(u64, EmoteSet, Vec<Emote>),
+    EmoteDone(u64, EmoteSet, Reply<()>),
+    LocalClip(Reply<std::path::PathBuf>),
+    CacheCleared(Reply<u64>),
+    Badges(u64, HashMap<String, (String, String)>),
+    Account(u64, bool, Reply<Option<String>>),
+    WebLogin(u64, AccountProfile, WebAuthorization),
+    AccountViewDone(u64, Reply<()>),
+}
+
+fn channel_input(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let login = if raw.contains('/') || raw.starts_with("twitch.tv") {
+        let url = url::Url::parse(
+            if raw.starts_with("https://") {
+                raw.to_owned()
+            } else {
+                format!("https://{raw}")
+            }
+            .as_str(),
+        )?;
+        anyhow::ensure!(
+            matches!(
+                url.host_str(),
+                Some("www.twitch.tv" | "twitch.tv" | "m.twitch.tv")
+            ),
+            "{}",
+            crate::i18n::text("Укажите ссылку на канал Twitch")
+        );
+        let parts: Vec<_> = url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+            .collect();
+        anyhow::ensure!(
+            parts.len() == 1 || (parts.len() == 2 && parts[1] == "videos"),
+            "{}",
+            crate::i18n::text("Нужна ссылка на страницу канала")
+        );
+        parts[0].to_owned()
+    } else {
+        raw.trim_start_matches('@').to_owned()
+    };
+    anyhow::ensure!(
+        !login.is_empty()
+            && login.len() <= 25
+            && login
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        "{}",
+        crate::i18n::text("Введите имя канала Twitch")
+    );
+    Ok(login.to_ascii_lowercase())
+}
+
+struct DeskState {
+    replay: replay::Replay,
+    channel_epoch: u64,
+    media_epoch: u64,
+    account_epoch: u64,
+    channel: Option<Channel>,
+    viewers: Option<u64>,
+    next_viewer_refresh: Instant,
+    viewer_refresh_pending: bool,
+    videos: Vec<Video>,
+    guest_has_more: bool,
+    cursor: Option<String>,
+    listing: bool,
+    listed: bool,
+    list_error: String,
+    login: Option<String>,
+    auth_cancel: Option<Arc<AtomicBool>>,
+    checked: Instant,
+    emote_cancel: Arc<AtomicBool>,
+    web_emotes_dirty: bool,
+    badges: HashMap<String, (String, String)>,
+    emotes: EmoteCatalog,
+    source: Source,
+    qualities: Vec<Quality>,
+    quality: String,
+    media_open: bool,
+    finding_archive: bool,
+    archive_available: bool,
+    next_archive_check: Instant,
+    rewind_seconds: u64,
+    vod: Option<Video>,
+    paused: bool,
+    playing: bool,
+}
+
+pub struct Desk {
+    browse: browse::Browse,
+    state: DeskState,
+    services: Services,
+    ctx: egui::Context,
+    tx: mpsc::Sender<Event>,
+    rx: mpsc::Receiver<Event>,
+    player: Option<Rc<dyn Playback>>,
+    multistream: multistream::Multistream,
+    saving_clip: bool,
+    clearing_cache: bool,
+    cleared_cache: Option<Reply<u64>>,
+    window: VideoWindow,
+    chat_window: VideoWindow,
+    hls_chat: Option<(String, Rc<WebPlayer>)>,
+    hls_chat_recovery: ChatRecovery,
+    drops: drops::Drops,
+    web_width_preview: Option<f32>,
+    art: Artwork,
+    logo: egui::TextureHandle,
+    language_picker: Option<interface::LanguagePicker>,
+    page: Page,
+    channel_tab: ChannelTab,
+    channel_media: ChannelMedia,
+    clip_view: Option<(Clip, Rc<WebPlayer>)>,
+    input: String,
+    channel_login: String,
+    // Static status keys are translated when drawn so a language change updates them immediately.
+    status: String,
+    client_id: String,
+    auth_status: String,
+    auth_view: Option<Rc<AccountView>>,
+    auth_window: VideoWindow,
+    web_profile: Option<AccountProfile>,
+    proxy_input: String,
+    proxy_for_source: bool,
+    proxy_feedback: String,
+    auth_view_error: Option<String>,
+    signing_out: bool,
+    chat_open: bool,
+    volume: f64,
+    muted: bool,
+    fullscreen: bool,
+    player_settings: Option<interface::PlayerSettings>,
+    watch_wheel: f32,
+    watch_arrow_scroll: interface::WatchArrowScroll,
+    watch_scroll_to_top: bool,
+    drag_time: Option<f64>,
+    prefs: Preferences,
+}
+
+impl Desk {
+    pub fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Result<Self> {
+        crate::app_data::migrate()?;
+        let prefs = Preferences::load();
+        crate::i18n::select(prefs.language.as_deref());
+        std::thread::spawn(|| {
+            let _ = EdgeProfile::collect_retired();
+        });
+        let services = Services::new()?;
+        let window = VideoWindow::new(cc)?;
+        let auth_window = VideoWindow::new(cc)?;
+        let chat_window = VideoWindow::new(cc)?;
+        interface::style(&cc.egui_ctx);
+        let login = services.saved_login();
+        let mut client_id = std::env::var("TWITCH_CLIENT_ID")
+            .ok()
+            .or_else(|| option_env!("TWITCH_CLIENT_ID").map(str::to_owned))
+            .or_else(|| services.saved_client_id())
+            .unwrap_or_default();
+        if client_id.is_empty() {
+            if let Some(dir) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.to_owned()))
+            {
+                client_id = std::fs::read_to_string(dir.join("twitch-client-id.txt"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+            }
+        }
+        if client_id.is_empty() {
+            client_id = "gvelwlmsl2d1fkw4cjz9kbfkegcqg7".into();
+        }
+        let (tx, rx) = mpsc::channel();
+        let state = DeskState {
+            replay: replay::Replay::default(),
+            channel_epoch: 0,
+            media_epoch: 0,
+            account_epoch: 0,
+            channel: None,
+            viewers: None,
+            next_viewer_refresh: Instant::now(),
+            viewer_refresh_pending: false,
+            videos: vec![],
+            guest_has_more: false,
+            cursor: None,
+            listing: false,
+            listed: false,
+            list_error: String::new(),
+            login,
+            auth_cancel: None,
+            checked: Instant::now(),
+            emote_cancel: Arc::new(false.into()),
+            web_emotes_dirty: true,
+            badges: HashMap::new(),
+            emotes: EmoteCatalog::default(),
+            source: Source::Live,
+            qualities: vec![],
+            quality: String::new(),
+            media_open: false,
+            finding_archive: false,
+            archive_available: false,
+            next_archive_check: Instant::now(),
+            rewind_seconds: 0,
+            vod: None,
+            paused: false,
+            playing: false,
+        };
+        let mut app = Self {
+            browse: browse::Browse::default(),
+            art: Artwork::new(services.clone(), cc.egui_ctx.clone()),
+            logo: cc.egui_ctx.load_texture(
+                "stream-player-logo",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
+            language_picker: None,
+            web_profile: services.web_profile(),
+            proxy_input: prefs.hls.proxy.clone().unwrap_or_default(),
+            proxy_for_source: prefs.hls.proxy_for_source,
+            proxy_feedback: String::new(),
+            auth_view: None,
+            auth_window,
+            auth_view_error: None,
+            signing_out: false,
+            services,
+            state,
+            ctx: cc.egui_ctx.clone(),
+            tx,
+            rx,
+            player: None,
+            multistream: multistream::Multistream::default(),
+            saving_clip: false,
+            clearing_cache: false,
+            cleared_cache: None,
+            window,
+            chat_window,
+            hls_chat: None,
+            hls_chat_recovery: ChatRecovery::default(),
+            drops: drops::Drops::default(),
+            web_width_preview: None,
+            page: Page::Home,
+            channel_tab: ChannelTab::Home,
+            channel_media: ChannelMedia::default(),
+            clip_view: None,
+            input: String::new(),
+            channel_login: String::new(),
+            status: String::new(),
+            client_id,
+            auth_status: String::new(),
+            chat_open: true,
+            volume: 80.,
+            muted: false,
+            fullscreen: false,
+            player_settings: None,
+            watch_wheel: 0.,
+            watch_arrow_scroll: Default::default(),
+            watch_scroll_to_top: false,
+            drag_time: None,
+            prefs,
+        };
+        if app.state.login.is_some() {
+            app.validate()
+        }
+        if let Some(channel) = std::env::args().nth(1) {
+            app.open_channel(&channel);
+        } else {
+            app.fetch_cards(browse::FeedKind::Home, false);
+        }
+        Ok(app)
+    }
+    fn job(&self, task: impl FnOnce(Services) -> Event + Send + 'static) {
+        let (s, tx, ctx) = (self.services.clone(), self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let event = task(s);
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+    fn play_selected(&mut self, start: f64) -> Result<()> {
+        let reused = self.player.is_some();
+        if self.player.is_none() {
+            let hwnd = self.window.handle();
+            let player: Rc<dyn Playback> = match self.prefs.engine {
+                Engine::Web => Rc::new(WebPlayer::new(hwnd, self.ctx.clone(), self.web_profile)?),
+                Engine::Hls => Rc::new(HlsPlayer::new(hwnd, self.ctx.clone(), &self.prefs.hls)?),
+            };
+            self.window.attach(&player, self.prefs.minimize);
+            self.player = Some(player);
+        }
+        let player = self.player.as_ref().unwrap();
+        match &self.state.source {
+            Source::Live => player.open_channel(&self.channel_login)?,
+            Source::Video(id) => player.open_video(id, start)?,
+        }
+        self.state.media_open = true;
+        self.state.web_emotes_dirty = true;
+        player.set_volume(self.volume)?;
+        player.set_muted(self.muted)?;
+        crate::diagnostics::log(
+            serde_json::json!({"event":"select","engine":self.prefs.engine,"channel":self.channel_login,
+            "kind":if self.state.vod.is_some() {"video"} else {"live"},"reused":reused, "pid":player.browser_pid()}),
+        );
+        Ok(())
+    }
+    fn reset_media_state(&mut self) {
+        self.watch_wheel = 0.;
+        self.watch_arrow_scroll = Default::default();
+        self.state.replay.reset(0);
+        self.state.media_epoch += 1;
+        self.state.playing = false;
+        self.state.paused = false;
+        self.state.media_open = false;
+        self.state.finding_archive = false;
+        self.state.archive_available = false;
+        self.state.next_archive_check = Instant::now();
+        self.state.rewind_seconds = 0;
+        self.state.qualities.clear();
+        self.state.quality.clear();
+        self.drag_time = None;
+    }
+    fn switch_engine(&mut self, engine: Engine) {
+        let active = self.state.media_open;
+        let start = self.position();
+        let paused = self.state.paused;
+        self.stop_media();
+        self.player_settings = None;
+        self.prefs.engine = engine;
+        if engine == Engine::Web {
+            self.volume = self.volume.min(100.);
+        }
+        let saved = self.prefs.save();
+        if active {
+            self.status = "Переключаем плеер…".into();
+            let result = self.play_selected(start).and_then(|_| {
+                if let Some(player) = self.player.as_ref().filter(|_| paused) {
+                    player.set_paused(true)?;
+                }
+                Ok(())
+            });
+            self.report(result);
+        }
+        self.report(saved);
+    }
+    fn save_live_proxy(&mut self) -> Result<()> {
+        let proxy = crate::preferences::live_proxy(&self.proxy_input)?;
+        self.proxy_input = proxy.clone().unwrap_or_default();
+        if proxy == self.prefs.hls.proxy && self.proxy_for_source == self.prefs.hls.proxy_for_source
+        {
+            return Ok(());
+        }
+        let previous = self.prefs.hls.clone();
+        self.prefs.hls.proxy = proxy;
+        self.prefs.hls.proxy_for_source = self.proxy_for_source;
+        if let Err(error) = self.prefs.save() {
+            self.prefs.hls = previous;
+            return Err(error);
+        }
+        if self.prefs.engine == Engine::Hls
+            && self.state.media_open
+            && matches!(self.state.source, Source::Live)
+        {
+            let paused = self.state.paused;
+            self.stop_media();
+            self.play_selected(0.)?;
+            self.restore_seek_pause(paused);
+        } else if let Some(player) = &self.player {
+            player.apply_hls_settings(&self.prefs.hls)?;
+        }
+        Ok(())
+    }
+    fn stop_media(&mut self) {
+        self.close_multistream();
+        let result = self.window.dock();
+        self.report(result);
+        self.reset_media_state();
+        self.hls_chat.take();
+        self.hls_chat_recovery = ChatRecovery::default();
+        self.web_width_preview = None;
+        if let Some(player) = self.player.take() {
+            let pid = player.browser_pid();
+            drop(player);
+            crate::diagnostics::log(serde_json::json!({"event":"media-closed","pid":pid}));
+        }
+    }
+    fn uses_chat_window(&self) -> bool {
+        self.page == Page::Channel || self.prefs.engine == Engine::Hls || !self.state.media_open
+    }
+
+    fn ensure_hls_chat(&mut self) -> Result<()> {
+        if self.hls_chat.is_none() {
+            let view = WebPlayer::new_chat(
+                self.chat_window.handle(),
+                self.ctx.clone(),
+                self.web_profile,
+            )?;
+            self.hls_chat = Some((String::new(), Rc::new(view)));
+        }
+        let (channel, view) = self.hls_chat.as_mut().unwrap();
+        if channel != &self.channel_login {
+            view.open_channel(&self.channel_login)?;
+            channel.clone_from(&self.channel_login);
+            self.state.web_emotes_dirty = true;
+        }
+        Ok(())
+    }
+    fn restore_hls_chat(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.hls_chat_recovery.may_start(now) {
+            return false;
+        }
+        if let Err(error) = self.ensure_hls_chat() {
+            self.hls_chat_failed(crate::i18n::format(
+                "Не удалось открыть чат Twitch: {0}",
+                &[format!("{:#}", error)],
+            ));
+            return false;
+        }
+        if self
+            .hls_chat
+            .as_ref()
+            .is_some_and(|(_, view)| view.bridge_ready())
+        {
+            self.hls_chat_recovery.connected(now);
+            return true;
+        }
+        if self.hls_chat_recovery.startup_timed_out(now) {
+            self.hls_chat_failed(crate::i18n::text("Чат Twitch не успел подключиться").into());
+        }
+        false
+    }
+
+    fn hls_chat_failed(&mut self, message: String) {
+        self.hls_chat.take();
+        let delay = self.hls_chat_recovery.failed(Instant::now(), message);
+        self.ctx.request_repaint_after(delay.unwrap_or_default());
+    }
+
+    fn open_channel(&mut self, channel: &str) {
+        let login = match channel_input(channel) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
+        };
+        self.close_multistream();
+        let result = self.window.dock();
+        self.report(result);
+        self.reset_media_state();
+        if self.channel_login != login {
+            self.channel_tab = ChannelTab::Home;
+        }
+        self.channel_login = login;
+        self.page = Page::Watch;
+        self.state.vod = None;
+        self.state.source = Source::Live;
+        self.status = "Подключение к эфиру…".into();
+        self.refresh_channel();
+        let playback = self.play_selected(0.);
+        self.report(playback);
+    }
+    fn refresh_channel(&mut self) {
+        self.hls_chat_recovery = ChatRecovery::default();
+        self.web_width_preview = None;
+        self.state.viewers = None;
+        self.state.viewer_refresh_pending = false;
+        self.state.next_viewer_refresh = Instant::now() + Duration::from_secs(30);
+        self.state.emote_cancel.store(true, Ordering::Release);
+        self.state.emote_cancel = Arc::new(false.into());
+        self.state.emotes.retain_global_sets();
+        self.state.badges.clear();
+        self.state.web_emotes_dirty = true;
+        self.state.channel_epoch += 1;
+        self.channel_media = ChannelMedia::default();
+        self.state.channel = None;
+        self.state.videos.clear();
+        self.state.guest_has_more = false;
+        self.state.cursor = None;
+        self.state.listed = false;
+        self.state.listing = false;
+        self.state.list_error.clear();
+        if !self.channel_login.is_empty() {
+            for provider in Provider::COMMUNITY {
+                let global = provider.sets()[0];
+                if !self.state.emotes.sets.contains_key(&global) {
+                    self.load_emotes(global, "");
+                }
+            }
+            self.load_channel_panels();
+            let id = self.state.channel_epoch;
+            let login = self.channel_login.clone();
+            self.job(move |s| {
+                Event::ChannelSocialLinks(id, s.channel_social_links(&login).unwrap_or_default())
+            });
+            if crate::OFFICIAL_ONLY && self.state.login.is_none() {
+                // The embed can play a channel by name without a Helix session.
+                return;
+            }
+            let login = self.channel_login.clone();
+            self.job(move |s| Event::Channel(id, reply(s.channel(&login))));
+        }
+    }
+    fn load_videos(&mut self) {
+        if self.state.listing {
+            return;
+        }
+        if let Some(ch) = &self.state.channel {
+            let key = ch.id.clone();
+            let cursor = self.state.cursor.clone();
+            let id = self.state.channel_epoch;
+            self.state.listing = true;
+            self.state.list_error.clear();
+            self.job(move |s| Event::Videos(id, reply(s.videos(&key, cursor.as_deref()))));
+        }
+    }
+    fn check_live_archive(&mut self) {
+        if self.state.finding_archive
+            || !self.state.media_open
+            || !matches!(self.state.source, Source::Live)
+            || !self
+                .state
+                .channel
+                .as_ref()
+                .is_some_and(|ch| ch.stream_id.is_some())
+            || self.page != Page::Watch
+        {
+            return;
+        }
+        if let Some(ch) = self.state.channel.clone() {
+            self.state.finding_archive = true;
+            let epoch = self.state.media_epoch;
+            self.job(move |s| Event::Rewind(epoch, reply(s.current_archive(&ch))));
+        }
+    }
+    fn open_video(&mut self, v: Video) {
+        self.open_video_at(v, 0, false);
+    }
+    fn open_video_at(&mut self, v: Video, start_secs: u64, pause: bool) {
+        self.reset_media_state();
+        if start_secs > 0 {
+            self.state.replay.reset((start_secs * 1000) as i64);
+        }
+        self.page = Page::Watch;
+        self.state.source = Source::Video(v.id.clone());
+        self.state.vod = Some(v);
+        self.status = "Открываем запись в плеере Twitch…".into();
+        let result = self.play_selected(start_secs as f64);
+        self.report(result);
+        self.restore_seek_pause(pause);
+    }
+    fn go_live(&mut self, pause: bool) {
+        let channel = self.channel_login.clone();
+        self.open_channel(&channel);
+        self.restore_seek_pause(pause);
+    }
+    fn restore_seek_pause(&mut self, pause: bool) {
+        if pause && self.state.media_open {
+            if let Some(player) = &self.player {
+                let result = player.set_paused(true);
+                self.state.paused = result.is_ok();
+                self.report(result);
+            }
+        }
+    }
+    fn seek_relative(&mut self, seconds: i64) -> Result<()> {
+        if !self.state.media_open || seconds == 0 {
+            return Ok(());
+        }
+        if let Some(vod) = &self.state.vod {
+            let end = duration_ms(vod);
+            if end == 0 {
+                return Ok(());
+            }
+            let current_stream = self
+                .state
+                .channel
+                .as_ref()
+                .and_then(|c| c.stream_id.as_deref());
+            let live_archive =
+                current_stream.is_some() && current_stream == vod.stream_id.as_deref();
+            match relative_target(self.state.replay.position_ms, seconds, end, live_archive) {
+                SeekTarget::Live => self.go_live(self.state.paused),
+                SeekTarget::Position(target) => self.seek_time(target)?,
+            }
+        } else if let Some((player, dvr)) = self.player.as_ref().and_then(|p| Some((p, p.dvr()?))) {
+            let edge = dvr.ranges.last().unwrap().1;
+            let position = dvr.position.unwrap_or(edge);
+            let target = position.saturating_add(seconds.saturating_mul(1000));
+            if target >= edge && seconds > 0 && dvr.position.is_some() {
+                player.resume_live()?;
+            } else if seconds < 0 || dvr.position.is_some() {
+                let time = dvr.nearest(target).unwrap();
+                player.seek_live(time, seconds > 0)?;
+            }
+        } else if self.state.archive_available {
+            self.state.rewind_seconds = self
+                .state
+                .rewind_seconds
+                .saturating_add_signed(seconds.saturating_neg());
+            if self.state.rewind_seconds > 0 {
+                self.check_live_archive();
+            }
+        }
+        Ok(())
+    }
+    fn position(&self) -> f64 {
+        self.player
+            .as_ref()
+            .and_then(|p| p.position())
+            .unwrap_or_else(|| match self.state.source {
+                Source::Video(_) => self.state.replay.position_ms.max(0) as f64 / 1000.,
+                Source::Live => 0.,
+            })
+    }
+    fn seek_time(&mut self, target: i64) -> Result<()> {
+        if let Some(vod) = &self.state.vod {
+            let target = target.clamp(0, duration_ms(vod));
+            self.player
+                .as_ref()
+                .context(crate::i18n::text("Плеер не открыт"))?
+                .seek(target as f64 / 1000.)?;
+            self.state.replay.reset(target);
+        }
+        Ok(())
+    }
+    fn toggle_pause(&mut self) -> Result<()> {
+        self.player
+            .as_ref()
+            .context(crate::i18n::text("Плеер не открыт"))?
+            .set_paused(!self.state.paused)
+    }
+    fn validate(&mut self) {
+        self.state.checked = Instant::now();
+        let id = self.state.account_epoch;
+        self.job(move |s| Event::Account(id, false, reply(s.validate())));
+    }
+    fn open_account(&mut self) {
+        self.page = Page::Account;
+    }
+    fn sign_in_for(&mut self, destination: Page) {
+        if self.browse.after_login.is_none()
+            && self.state.auth_cancel.is_none()
+            && !self.signing_out
+        {
+            self.browse.after_login = Some(destination);
+            self.begin_sign_in();
+        }
+    }
+
+    fn selected_twitch_page(&self, start: f64) -> Result<TwitchPage> {
+        match &self.state.source {
+            Source::Live => TwitchPage::channel(&self.channel_login),
+            Source::Video(id) => TwitchPage::video(id, start),
+        }
+    }
+    fn begin_sign_in(&mut self) {
+        if self.state.auth_cancel.is_some() || self.signing_out {
+            return;
+        }
+        if self.client_id.trim().is_empty() {
+            self.auth_status = crate::i18n::text("Укажите Client ID приложения Twitch.").into();
+            return;
+        }
+        let client = self.client_id.trim().to_owned();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.state.auth_cancel = Some(flag.clone());
+        self.state.account_epoch += 1;
+        let id = self.state.account_epoch;
+        self.auth_view_error = None;
+        self.auth_status.clear();
+        // Use an inactive profile until Twitch has verified the account.
+        let slot = match self.web_profile {
+            Some(AccountProfile::A) => AccountProfile::B,
+            _ => AccountProfile::A,
+        };
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.job(move |s| {
+            let result = s.sign_in(&client, slot, &flag, |request| {
+                tx.send(Event::WebLogin(id, slot, request))
+                    .map_err(|_| anyhow::anyhow!("{}", crate::i18n::text("Окно закрыто")))?;
+                ctx.request_repaint();
+                Ok(())
+            });
+            Event::Account(id, true, reply(result.map(Some)))
+        });
+    }
+
+    fn cancel_sign_in(&mut self) {
+        if let Some(flag) = &self.state.auth_cancel {
+            flag.store(true, Ordering::Release);
+        }
+        self.auth_view.take();
+        self.auth_status.clear();
+        self.browse.after_login = None;
+    }
+
+    fn sign_out(&mut self) {
+        if self.state.auth_cancel.is_some() || self.signing_out {
+            return;
+        }
+        self.browse.after_login = None;
+        self.signing_out = true;
+        self.auth_status = crate::i18n::text("Выходим из Twitch…").into();
+        self.state.account_epoch += 1;
+        let id = self.state.account_epoch;
+        self.job(move |s| Event::Account(id, true, reply(s.sign_out().map(|_| None))));
+    }
+
+    fn open_auth_view(
+        &mut self,
+        id: u64,
+        profile: AccountProfile,
+        request: Option<WebAuthorization>,
+    ) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let notify = move |result| {
+            let _ = tx.send(Event::AccountViewDone(id, reply(result)));
+            ctx.request_repaint();
+        };
+        let result = AccountView::open(self.auth_window.handle(), profile, request, notify.clone());
+        match result {
+            Ok(view) => self.auth_view = Some(view),
+            Err(e) => notify(Err(e)),
+        }
+    }
+
+    fn sync_web_profile(&mut self, reload: bool) {
+        let profile = self.services.web_profile();
+        if !reload && profile == self.web_profile {
+            return;
+        }
+        self.web_profile = profile;
+        self.drops = drops::Drops::default();
+        self.hls_chat.take();
+        self.hls_chat_recovery = ChatRecovery::default();
+        self.state.web_emotes_dirty = true;
+        if self.prefs.engine == Engine::Web {
+            if self.state.media_open {
+                self.switch_engine(Engine::Web);
+            } else {
+                self.player.take();
+            }
+        }
+    }
+    fn receive(&mut self, ev: Event) -> Result<()> {
+        let channel = self.state.channel_epoch;
+        match ev {
+            Event::CacheCleared(result) => {
+                self.clearing_cache = false;
+                self.cleared_cache = Some(result);
+            }
+            Event::LocalClip(result) => {
+                self.saving_clip = false;
+                let path = result.map_err(anyhow::Error::msg)?;
+                self.status = crate::i18n::format(
+                    "Клип сохранён · {0}",
+                    &[path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string()],
+                );
+            }
+            Event::Browse(kind, token, result) => self.browse.finish(kind, token, result),
+            Event::SharedStreams(token, result) => self.finish_shared_streams(token, result),
+            Event::Categories(feed, token, result) => {
+                self.browse.finish_categories(feed, token, result)
+            }
+            Event::Replay(generation, result) => self.state.replay.receive(generation, result),
+            Event::Channel(id, r) if id == channel => match r {
+                Ok(ch) => {
+                    self.state.viewers = ch.viewers;
+                    self.load_channel_followers(&ch.id);
+                    for provider in Provider::COMMUNITY {
+                        self.load_emotes(provider.sets()[1], &ch.id);
+                    }
+                    if self.state.login.is_some() {
+                        let broadcaster = ch.id.clone();
+                        self.job(move |s| {
+                            let mut badges = s.chat_badges(None).unwrap_or_default();
+                            badges.extend(s.chat_badges(Some(&broadcaster)).unwrap_or_default());
+                            Event::Badges(id, badges)
+                        });
+                    }
+                    self.state.channel = Some(ch);
+                    if self.page == Page::Channel {
+                        self.load_videos();
+                    }
+                }
+                Err(e) => {
+                    self.state.list_error = e;
+                }
+            },
+            Event::Rewind(id, result) if id == self.state.media_epoch => {
+                self.state.finding_archive = false;
+                self.state.next_archive_check = Instant::now() + Duration::from_secs(90);
+                self.state.archive_available = result
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|v| v.duration_secs > 0);
+                let offset = std::mem::take(&mut self.state.rewind_seconds);
+                if offset == 0 {
+                    return Ok(());
+                }
+                match result {
+                    Ok(Some(v)) if v.duration_secs > 0 => {
+                        let start = v.duration_secs.saturating_sub(offset);
+                        self.open_video_at(v, start, self.state.paused);
+                    }
+                    Ok(_) => {
+                        self.status =
+                            "Twitch пока не опубликовал запись этого эфира для перемотки.".into()
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Event::Videos(id, r) if id == channel => {
+                self.state.listing = false;
+                self.state.listed = true;
+                match r {
+                    Ok(page) => {
+                        let mut seen: std::collections::HashSet<_> = self
+                            .state
+                            .videos
+                            .iter()
+                            .map(|video| video.id.clone())
+                            .collect();
+                        self.state.videos.extend(
+                            page.videos
+                                .into_iter()
+                                .filter(|video| seen.insert(video.id.clone())),
+                        );
+                        self.state.guest_has_more = page.guest_has_more;
+                        self.state.cursor = page
+                            .cursor
+                            .filter(|next| Some(next) != self.state.cursor.as_ref());
+                    }
+                    Err(e) => self.state.list_error = e,
+                }
+            }
+            Event::ViewerCount(id, result) if id == channel => {
+                self.state.viewer_refresh_pending = false;
+                self.state.viewers = result.unwrap_or(None);
+                self.state.next_viewer_refresh = Instant::now() + Duration::from_secs(30);
+            }
+            Event::Followers(id, total) if id == channel => self.channel_media.followers = total,
+            Event::ChannelPanels(id, result) if id == channel => {
+                self.channel_media.panels_loading = false;
+                self.channel_media.panels = Some(result);
+            }
+            Event::ChannelSocialLinks(id, links) if id == channel => {
+                self.channel_media.social_links = links;
+            }
+            Event::Clips(id, filter, result) if id == channel => {
+                if let Some(feed) = self.channel_media.clips.get_mut(&filter) {
+                    feed.finish(result);
+                }
+            }
+            Event::ClipHistory(id, result) if id == channel => {
+                self.channel_media
+                    .clips
+                    .entry(ClipFilter::All)
+                    .or_default()
+                    .finish_history(result);
+            }
+            Event::OldestClips(id, result) if id == channel => {
+                self.channel_media.oldest_clips.finish(result);
+            }
+            Event::Schedule(id, week, result)
+                if id == channel && self.channel_media.week == Some(week) =>
+            {
+                self.channel_media.schedule_loading = false;
+                self.channel_media.schedule = Some(result);
+            }
+            Event::Badges(id, badges) if id == channel => self.state.badges = badges,
+            Event::EmotePage(id, set, items) if id == channel => {
+                self.state.web_emotes_dirty = true;
+                self.state.emotes.extend(set, items)
+            }
+            Event::EmoteDone(id, set, result) if id == channel => {
+                self.state.web_emotes_dirty = true;
+                let catalog = self.state.emotes.sets.entry(set).or_default();
+                catalog.loading = false;
+                catalog.error = result.err();
+            }
+            Event::WebLogin(id, slot, request)
+                if id == self.state.account_epoch
+                    && self
+                        .state
+                        .auth_cancel
+                        .as_ref()
+                        .is_some_and(|c| !c.load(Ordering::Acquire)) =>
+            {
+                self.open_auth_view(id, slot, Some(request));
+            }
+            Event::AccountViewDone(id, result) if id == self.state.account_epoch => {
+                self.auth_view.take();
+                if let Err(e) = result {
+                    if let Some(c) = &self.state.auth_cancel {
+                        self.auth_view_error = Some(e.clone());
+                        c.store(true, Ordering::Release);
+                    }
+                    self.auth_status = e;
+                }
+                self.signing_out = false;
+            }
+            Event::Account(id, interactive, r) if id == self.state.account_epoch => {
+                let old_profile = self.web_profile;
+                let old_login = self.state.login.clone();
+                let refresh_web = interactive && matches!(&r, Ok(Some(_)));
+                if interactive {
+                    self.state.auth_cancel = None;
+                    self.auth_view.take();
+                }
+                match r {
+                    Ok(login) => {
+                        let changed = login != self.state.login;
+                        if changed {
+                            self.drops = drops::Drops::default();
+                        }
+                        self.state.login = login;
+                        self.auth_status.clear();
+                        if interactive {
+                            if let Some(destination) = self.browse.after_login.take() {
+                                self.page = destination;
+                            }
+                            if self.state.login.is_some() {
+                                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            }
+                        }
+                        if changed || interactive {
+                            self.browse.invalidate_account();
+                            self.refresh_channel();
+                        }
+                    }
+                    Err(e) => {
+                        self.auth_status = self.auth_view_error.take().unwrap_or(e);
+                        if self.state.login != self.services.saved_login() {
+                            self.browse.invalidate_account();
+                            self.state.login = self.services.saved_login();
+                            self.refresh_channel();
+                        }
+                    }
+                }
+                self.sync_web_profile(refresh_web || old_login != self.state.login);
+                if let Some(AccountProfile::Edge(old)) =
+                    old_profile.filter(|_| old_profile != self.web_profile)
+                {
+                    self.signing_out = false;
+                    std::thread::spawn(move || {
+                        let _ = old.retire();
+                    });
+                } else if let Some(old) = old_profile.filter(|_| old_profile != self.web_profile) {
+                    self.signing_out = true;
+                    self.open_auth_view(id, old, None);
+                } else {
+                    self.signing_out = false;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn poll(&mut self) {
+        self.art.poll();
+        self.multistream.poll();
+        if self.multistream.active && !self.multistream.shared_checked {
+            self.find_shared_streams(true);
+        }
+        for _ in 0..256 {
+            let Ok(ev) = self.rx.try_recv() else { break };
+            if let Err(e) = self.receive(ev) {
+                self.status = format!("{e:#}");
+            }
+        }
+        if let Some((_, chat)) = &self.hls_chat {
+            for event in chat.take_events() {
+                match event {
+                    PlayerEvent::WebViewFailed(error) => self.hls_chat_failed(error),
+                    PlayerEvent::OpenViewerChat => self.sign_in_for(self.page),
+                    PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
+                    PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
+                    PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(p) = &self.player {
+            for ev in p.take_events() {
+                if !self.state.media_open {
+                    continue;
+                }
+                match ev {
+                    PlayerEvent::ChatWidth { width, finished } => {
+                        if finished {
+                            self.web_width_preview = None;
+                            self.save_chat_width(Some(width));
+                        } else {
+                            self.web_width_preview = Some(width);
+                        }
+                    }
+                    PlayerEvent::OpenViewerChat => self.sign_in_for(Page::Watch),
+                    PlayerEvent::WatchWheel(delta)
+                        if self.page == Page::Watch && !self.multistream.active =>
+                    {
+                        self.watch_wheel = (self.watch_wheel + delta).clamp(-900., 900.);
+                    }
+                    PlayerEvent::WatchWheel(_) => {}
+                    PlayerEvent::WatchArrow(direction)
+                        if self.page == Page::Watch && !self.multistream.active =>
+                    {
+                        self.watch_arrow_scroll.add_steps(i64::from(direction));
+                    }
+                    PlayerEvent::WatchArrow(_) => {}
+                    PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
+                    PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
+                    PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
+                    PlayerEvent::Notice(message) => self.status = message,
+                    PlayerEvent::Playing => {
+                        self.state.playing = true;
+                        self.state.paused = false;
+                        self.status.clear();
+                    }
+                    PlayerEvent::Paused => {
+                        self.state.playing = false;
+                        self.state.paused = true;
+                    }
+                    PlayerEvent::Ended => {
+                        self.state.playing = false;
+                        self.status = "Воспроизведение завершено".into();
+                    }
+                    PlayerEvent::Offline => {
+                        self.state.playing = false;
+                        self.status = "Канал сейчас не в эфире".into();
+                    }
+                    PlayerEvent::Blocked => {
+                        self.state.playing = false;
+                        self.status = "Нажмите ▶ в плеере Twitch, чтобы начать просмотр.".into();
+                    }
+                    PlayerEvent::Error(e) | PlayerEvent::WebViewFailed(e) => {
+                        self.state.playing = false;
+                        self.status = e;
+                    }
+                    PlayerEvent::State(snapshot) => {
+                        self.state.paused = snapshot.paused;
+                        self.state.playing = snapshot.playing;
+                        self.state.quality = snapshot.quality;
+                        self.state.qualities = snapshot.qualities;
+                        self.muted = snapshot.muted;
+                        self.volume = snapshot.volume;
+                    }
+                }
+            }
+        }
+        if self.state.login.is_some()
+            && self.state.auth_cancel.is_none()
+            && !self.signing_out
+            && self.state.checked.elapsed() >= Duration::from_secs(3600)
+        {
+            self.validate()
+        }
+        if Instant::now() >= self.state.next_archive_check && !self.window.is_minimized() {
+            self.check_live_archive();
+        }
+        self.poll_replay();
+        self.poll_browse();
+        if self.prefs.engine == Engine::Hls
+            && self.page == Page::Watch
+            && matches!(self.state.source, Source::Live)
+            && !self.channel_login.is_empty()
+            && !self.window.is_minimized()
+            && !self.state.viewer_refresh_pending
+            && Instant::now() >= self.state.next_viewer_refresh
+        {
+            self.state.viewer_refresh_pending = true;
+            let id = self.state.channel_epoch;
+            let login = self.channel_login.clone();
+            self.job(move |s| Event::ViewerCount(id, reply(s.viewer_count(&login))));
+        }
+    }
+    fn record_emote_use(&mut self, url: String) {
+        let usage = &mut self.prefs.community_emote_use;
+        if usage.len() >= 256 && !usage.contains_key(&url) {
+            if let Some(key) = usage
+                .iter()
+                .min_by_key(|(_, count)| *count)
+                .map(|(key, _)| key.clone())
+            {
+                usage.remove(&key);
+            }
+        }
+        let count = usage.entry(url).or_default();
+        *count = count.saturating_add(1);
+        self.state.web_emotes_dirty = true;
+        let result = self.prefs.save();
+        self.report(result);
+    }
+
+    fn retry_community_emotes(&mut self) {
+        let channel = self
+            .state
+            .channel
+            .as_ref()
+            .map(|channel| channel.id.clone());
+        for provider in Provider::COMMUNITY {
+            let [global, local] = provider.sets();
+            if self
+                .state
+                .emotes
+                .sets
+                .get(&global)
+                .is_some_and(|set| set.error.is_some())
+            {
+                self.load_emotes(global, "");
+            }
+            if let Some(channel) = &channel {
+                if self
+                    .state
+                    .emotes
+                    .sets
+                    .get(&local)
+                    .is_some_and(|set| set.error.is_some())
+                {
+                    self.load_emotes(local, channel);
+                }
+            }
+        }
+        if channel.is_none() && !self.channel_login.is_empty() && !self.state.list_error.is_empty()
+        {
+            self.refresh_channel();
+        }
+    }
+
+    fn set_community_emotes(&mut self, enabled: bool) {
+        self.prefs.community_emotes = enabled;
+        self.state.web_emotes_dirty = true;
+        let result = self.prefs.save();
+        self.report(result);
+    }
+
+    fn report(&mut self, result: Result<()>) {
+        if let Err(e) = result {
+            self.status = format!("{e:#}");
+        }
+    }
+}
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.state.emote_cancel.store(true, Ordering::Release);
+        self.cancel_sign_in();
+        self.close_multistream();
+        self.player.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn channel_input_accepts_handles_and_twitch_channel_links() {
+        for raw in [
+            "Some_User",
+            "@some_user",
+            "https://www.twitch.tv/Some_User/",
+            "twitch.tv/some_user/videos?filter=archives",
+        ] {
+            assert_eq!(channel_input(raw).unwrap(), "some_user");
+        }
+        for raw in [
+            "",
+            "https://example.com/stream",
+            "https://twitch.tv/videos/123",
+            "user name",
+            "https://twitch.tv/",
+        ] {
+            assert!(channel_input(raw).is_err());
+        }
+    }
+}

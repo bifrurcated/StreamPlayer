@@ -1,0 +1,28 @@
+Windows video engine
+
+libmpv-2.dll is the generic x86_64 Windows build from shinchiro, dated
+2026-11-11. The SDK archive SHA-256 is
+273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452.
+
+Binary distribution and build workflow
+https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111
+https://github.com/shinchiro/mpv-winbuild-cmake/actions/runs/42927840447
+
+mpv source at this build's revision
+https://github.com/mpv-player/mpv/tree/bcde6b93cca4d128d84e1a60d1a6db2cd81c889e
+
+Windows toolchain sources, dependency origins and build scripts
+https://github.com/shinchiro/mpv-winbuild-cmake/tree/20261111
+
+See libmpv/Copyright, LICENSE.GPL and LICENSE.LGPL for upstream's licensing
+details. The adjacent rust-packages.txt identifies the Rust dependencies and
+their declared licenses. The rust directory contains upstream license files
+supplied with the crates.
+
+Vulkan loader
+
+The libmpv build imports vulkan-1.dll, including when video output uses
+Direct3D. The x64 loader from LunarG's Vulkan Runtime 1.4.357.0 is included
+beside the program. Its license accompanies this file in VulkanRT-License.txt.
+https://vulkan.lunarg.com/sdk/home
+https://github.com/KhronosGroup/Vulkan-Loader

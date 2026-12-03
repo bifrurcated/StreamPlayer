@@ -1,0 +1,35 @@
+[package]
+name = "stream-player"
+version = "0.5.2"
+edition = "2021"
+license = "MIT"
+description = "Portable desktop app for watching Twitch streams on Windows"
+
+[features]
+official-only = []
+latency-benchmark = []
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[dependencies]
+libloading = "0.8"
+anyhow = "1"
+base64 = "0.22"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+rand = "0.8"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+url = "2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse"] }
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-normalization = "0.1"
+unicode-bidi = "0.3"
+arabic_reshaper = "0.4"

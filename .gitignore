@@ -1,0 +1,15 @@
+/.build-tools/
+/target/
+/dist/
+/.idea/
+
+.env
+.env.*
+!.env.example
+/twitch-client-id.txt
+*.dpapi
+*.key
+*.pfx
+*.p12
+*.dmp
+*.log

@@ -1,0 +1,290 @@
+use super::*;
+use crate::app::{browse::SIDEBAR_PAGE_SIZE, interface::navigation::channel_row};
+
+impl Desk {
+    pub(super) fn home_page(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("home-feeds")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(crate::i18n::text("Главная"))
+                            .size(29.)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let busy = [FeedKind::Home, FeedKind::Following]
+                            .iter()
+                            .any(|k| self.browse.list(*k).loading);
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(crate::i18n::text("Обновить")))
+                            .clicked()
+                        {
+                            self.fetch_cards(FeedKind::Home, false);
+                            if self.services.can_read_follows() {
+                                self.fetch_cards(FeedKind::Following, false);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(12.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(crate::i18n::text("Отслеживаемые каналы"))
+                            .size(20.)
+                            .strong(),
+                    );
+                    if self.services.can_read_follows()
+                        && ui.link(crate::i18n::text("Смотреть все")).clicked()
+                    {
+                        self.page = Page::Following;
+                    }
+                });
+                if !self.services.can_read_follows() {
+                    let guest = self.state.login.is_none();
+                    secondary(
+                        ui,
+                        if guest {
+                            crate::i18n::text("Войдите, чтобы увидеть свои каналы.")
+                        } else {
+                            crate::i18n::text("Stream Player нужен доступ к отслеживаемым каналам.")
+                        },
+                    );
+                    if ui
+                        .link(if guest {
+                            crate::i18n::text("Войти в Twitch")
+                        } else {
+                            crate::i18n::text("Обновить разрешения")
+                        })
+                        .clicked()
+                    {
+                        self.sign_in_for(Page::Home);
+                    }
+                } else {
+                    self.home_feed_status(
+                        ui,
+                        FeedKind::Following,
+                        crate::i18n::text("Отслеживаемых каналов пока нет."),
+                    );
+                    let slots =
+                        ((ui.available_width() + 14.) / 243.).floor().clamp(2., 6.) as usize;
+                    let followed = self.browse.home_follows(slots);
+                    if let Some(card) = tile_grid(ui, &mut self.art, &followed) {
+                        self.open_card(&card);
+                    }
+                }
+                ui.add_space(16.);
+                ui.label(
+                    RichText::new(crate::i18n::text("Рекомендуемые каналы"))
+                        .size(20.)
+                        .strong(),
+                );
+                if self.browse.list(FeedKind::Related).error.is_some() {
+                    self.home_feed_status(ui, FeedKind::Related, "");
+                }
+                let limit = self.browse.home_visible.max(12);
+                let (kind, cards) = self.browse.recommendations(limit + 1);
+                let has_hidden = cards.len() > limit;
+                let cards = &cards[..cards.len().min(limit)];
+                if cards.is_empty() {
+                    if self.browse.list(FeedKind::Related).loading {
+                        ui.spinner();
+                    } else {
+                        self.home_feed_status(
+                            ui,
+                            FeedKind::Home,
+                            crate::i18n::text("Сейчас нет других рекомендованных эфиров."),
+                        );
+                    }
+                    return;
+                }
+                if kind == FeedKind::Related {
+                    secondary(
+                        ui,
+                        crate::i18n::text("По категориям ваших отслеживаемых каналов"),
+                    );
+                } else {
+                    secondary(ui, crate::i18n::text("Общая подборка Twitch"));
+                }
+                ui.add_space(5.);
+                let mut open = None;
+                let tiles = if ui.available_width() >= 540. {
+                    if featured(ui, &mut self.art, cards[0]) {
+                        open = Some(cards[0].clone());
+                    }
+                    ui.add_space(12.);
+                    &cards[1..]
+                } else {
+                    &cards[..]
+                };
+                if let Some(card) = tile_grid(ui, &mut self.art, tiles).or(open) {
+                    self.open_card(&card);
+                } else if has_hidden {
+                    if pagination_tail(ui, crate::i18n::text("Загружаем эфиры…")) {
+                        self.browse.home_visible = limit + 12;
+                        ui.ctx().request_repaint();
+                    }
+                } else if let Some(more) = page_status(
+                    ui,
+                    self.browse.list(kind),
+                    crate::i18n::text("Загружаем эфиры…"),
+                    "",
+                ) {
+                    self.fetch_cards(kind, more);
+                }
+            });
+    }
+
+    fn home_feed_status(&mut self, ui: &mut egui::Ui, kind: FeedKind, empty: &str) {
+        let feed = self.browse.list(kind);
+        if let Some(message) = &feed.error {
+            secondary(ui, message);
+            if ui.button(crate::i18n::text("Повторить")).clicked() {
+                self.fetch_cards(kind, false);
+            }
+        } else if feed.loading || !feed.loaded {
+            ui.spinner();
+        } else if (feed.items.is_empty() || kind == FeedKind::Home) && !empty.is_empty() {
+            secondary(ui, empty);
+        }
+    }
+
+    pub(in crate::app::interface) fn sidebar_channels(
+        &mut self,
+        ui: &mut egui::Ui,
+        expanded: bool,
+    ) {
+        ui.add_space(8.);
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar-channels")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut opened = None;
+                let mut load = Vec::new();
+                let mut expand = Vec::new();
+                let mut collapse = None;
+                let limit = |group| {
+                    if expanded {
+                        self.browse.sidebar_limit(group)
+                    } else {
+                        SIDEBAR_PAGE_SIZE
+                    }
+                };
+                let followed = self.browse.home_follows(limit(FeedKind::Following) + 1);
+                let (kind, recommended) = self.browse.recommendations(limit(FeedKind::Related) + 1);
+                for (group, heading, cards) in [
+                    (
+                        FeedKind::Following,
+                        crate::i18n::text("Отслеживаемые каналы"),
+                        followed,
+                    ),
+                    (
+                        kind,
+                        if kind == FeedKind::Related {
+                            crate::i18n::text("Рекомендуемые каналы")
+                        } else {
+                            crate::i18n::text("Подборка Twitch")
+                        },
+                        recommended,
+                    ),
+                ] {
+                    let limit = limit(group);
+                    let has_hidden = cards.len() > limit;
+                    let available = cards.len().min(limit);
+                    let feed = self.browse.list(group);
+                    if cards.is_empty()
+                        && (!expanded
+                            || (group == FeedKind::Following && !self.services.can_read_follows()))
+                    {
+                        continue;
+                    }
+                    ui.separator();
+                    let heading = expanded.then(|| {
+                        ui.add_space(3.);
+                        ui.add(
+                            egui::Label::new(RichText::new(heading).size(15.).strong().color(TEXT))
+                                .wrap(),
+                        )
+                    });
+                    if cards.is_empty() {
+                        if let Some(error) = &feed.error {
+                            if ui
+                                .link(crate::i18n::text("Повторить загрузку"))
+                                .on_hover_text(error)
+                                .clicked()
+                            {
+                                load.push((group, feed.cursor.is_some()));
+                            }
+                        } else if feed.loading || !feed.loaded {
+                            ui.spinner();
+                        } else {
+                            secondary(ui, crate::i18n::text("Каналов пока нет"));
+                        }
+                    }
+                    for card in cards.into_iter().take(limit) {
+                        if channel_row(ui, &mut self.art, card, false, true).clicked() {
+                            opened = Some(card.clone());
+                        }
+                    }
+                    if let Some(heading) = heading.filter(|_| available > 0) {
+                        ui.horizontal_wrapped(|ui| {
+                            let more = if !has_hidden && feed.loading {
+                                ui.spinner();
+                                false
+                            } else if let Some(error) = feed.error.as_ref().filter(|_| !has_hidden)
+                            {
+                                ui.link(crate::i18n::text("Повторить загрузку"))
+                                    .on_hover_text(error)
+                                    .clicked()
+                            } else if has_hidden || feed.cursor.is_some() {
+                                if limit == SIDEBAR_PAGE_SIZE {
+                                    ui.link(crate::i18n::text("Показать ещё")).clicked()
+                                } else {
+                                    pagination_tail(ui, crate::i18n::text("Загружаем…"))
+                                }
+                            } else {
+                                false
+                            };
+                            if more {
+                                if available >= limit || limit == SIDEBAR_PAGE_SIZE {
+                                    expand.push(group);
+                                }
+                                if !has_hidden {
+                                    load.push((group, feed.cursor.is_some()));
+                                }
+                            }
+                            if limit > SIDEBAR_PAGE_SIZE
+                                && ui
+                                    .link(crate::i18n::text("Скрыть"))
+                                    .on_hover_text(crate::i18n::text(
+                                        "Показать первые пять каналов",
+                                    ))
+                                    .clicked()
+                            {
+                                collapse = Some(group);
+                                heading.scroll_to_me(Some(Align::Min));
+                            }
+                        });
+                    }
+                }
+                if let Some(card) = opened {
+                    self.open_card(&card);
+                } else {
+                    for group in expand.into_iter().filter(|group| Some(*group) != collapse) {
+                        self.browse.expand_sidebar(group);
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some(group) = collapse {
+                        self.browse.collapse_sidebar(group);
+                    }
+                    for (group, more) in load
+                        .into_iter()
+                        .filter(|(group, _)| Some(*group) != collapse)
+                    {
+                        self.fetch_cards(group, more);
+                    }
+                }
+            });
+    }
+}

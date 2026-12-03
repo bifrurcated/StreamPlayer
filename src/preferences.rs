@@ -1,0 +1,281 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Minimize {
+    #[default]
+    Sound,
+    Pause,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Web,
+    Hls,
+}
+
+pub(crate) const DEFAULT_CHAT_WIDTH: f32 = 320.;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HlsSettings {
+    pub render: crate::player::RenderQuality,
+    pub upscale: crate::player::Upscale,
+    pub upscale_algorithm: crate::player::UpscaleAlgorithm,
+    pub nvidia_vsr: bool,
+    pub deblock: u8,
+    pub low_latency: bool,
+    pub codec: Option<String>,
+    pub proxy: Option<String>,
+    pub proxy_for_source: bool,
+    pub compressor: bool,
+}
+
+impl Default for HlsSettings {
+    fn default() -> Self {
+        Self {
+            render: Default::default(),
+            upscale: crate::player::Upscale::Off,
+            upscale_algorithm: Default::default(),
+            nvidia_vsr: false,
+            deblock: 0,
+            low_latency: true,
+            codec: None,
+            proxy: option_env!("TWITCH_HLS_PROXY").and_then(|url| live_proxy(url).ok().flatten()),
+            proxy_for_source: true,
+            compressor: false,
+        }
+    }
+}
+
+impl HlsSettings {
+    pub fn video_processing(&self) -> crate::player::VideoProcessing {
+        crate::player::VideoProcessing {
+            upscale: self.upscale,
+            upscale_algorithm: self.upscale_algorithm,
+            nvidia_vsr: self.nvidia_vsr,
+            deblock: self.deblock,
+        }
+    }
+}
+
+pub fn live_proxy(input: &str) -> Result<Option<String>> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let url = url::Url::parse(input).context(crate::i18n::text(
+        "Введите адрес вида http://127.0.0.1:8080",
+    ))?;
+    anyhow::ensure!(
+        url.scheme() == "http"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.port_or_known_default() != Some(0),
+        "{}",
+        crate::i18n::text("Нужен HTTP-адрес прокси без имени пользователя, пароля и пути")
+    );
+    Ok(Some(url.origin().ascii_serialization()))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub language: Option<String>,
+    pub engine: Engine,
+    pub minimize: Minimize,
+    pub chat_width: f32,
+    pub navigation_expanded: Option<bool>,
+    pub navigation_width: Option<f32>,
+    pub community_emotes: bool,
+    pub community_emote_use: BTreeMap<String, u32>,
+    pub theater: bool,
+    pub hls: HlsSettings,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            engine: Engine::default(),
+            language: None,
+            minimize: Minimize::default(),
+            chat_width: DEFAULT_CHAT_WIDTH,
+            navigation_expanded: None,
+            navigation_width: None,
+            community_emotes: true,
+            community_emote_use: BTreeMap::new(),
+            theater: false,
+            hls: HlsSettings::default(),
+        }
+    }
+}
+
+impl Preferences {
+    fn path() -> PathBuf {
+        crate::app_data::directory()
+            .join(if crate::OFFICIAL_ONLY {
+                "playback-official.json"
+            } else {
+                "playback.json"
+            })
+    }
+    pub fn load() -> Self {
+        let mut prefs: Self = fs::read(Self::path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if crate::OFFICIAL_ONLY {
+            prefs.engine = Engine::Web;
+        }
+        prefs
+    }
+    pub fn save(&self) -> Result<()> {
+        self.save_at(&Self::path())
+    }
+    fn save_at(&self, path: &Path) -> Result<()> {
+        fs::create_dir_all(
+            path.parent()
+                .context(crate::i18n::text("Нет папки настроек"))?,
+        )?;
+        let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(tmp);
+            return Err(err).context(crate::i18n::text(
+                "Не удалось сохранить настройки приложения",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Minimize {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sound => crate::i18n::text("Оставить звук"),
+            Self::Pause => crate::i18n::text("Поставить на паузу"),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_proxy_accepts_a_route_without_storing_secrets() {
+        assert_eq!(live_proxy("  ").unwrap(), None);
+        assert_eq!(
+            live_proxy(" http://[::1]:8080/ ").unwrap().as_deref(),
+            Some("http://[::1]:8080")
+        );
+        for invalid in [
+            "http://user:pass@example.com",
+            "http://example.com/path",
+            "file:///etc/proxy",
+            "http://example.com?token=example",
+        ] {
+            assert!(live_proxy(invalid).is_err());
+        }
+    }
+    #[test]
+    fn browser_preference_migrates_without_resetting_playback() {
+        let prefs: Preferences = serde_json::from_str(
+            r#"{"engine":"hls","login_surface":"Browser","login_browser":"Chrome","chat_width":425}"#,
+        ).unwrap();
+        assert_eq!(prefs.engine, Engine::Hls);
+        assert_eq!(prefs.chat_width, 425.);
+        for former_surface in ["Browser", "ManagedChrome", "ManagedEdge", "Embedded"] {
+            let previous: Preferences = serde_json::from_value(serde_json::json!({
+                "login_surface": former_surface, "engine": "hls", "minimize": "pause"
+            }))
+            .unwrap();
+            assert_eq!(previous.engine, Engine::Hls);
+            assert!(previous.minimize == Minimize::Pause);
+        }
+    }
+    #[test]
+    fn minimize_policy_survives_relaunch() {
+        let p = std::env::temp_dir().join(format!("desk-pref-{}.json", rand::random::<u64>()));
+        Preferences::default().save_at(&p).unwrap();
+        Preferences {
+            language: Some("es-MX".into()),
+            navigation_expanded: Some(true),
+            navigation_width: Some(235.),
+            community_emotes: false,
+            community_emote_use: BTreeMap::from([("emote".into(), 3)]),
+            minimize: Minimize::Pause,
+            engine: Engine::Hls,
+            chat_width: 425.,
+            theater: true,
+            hls: HlsSettings {
+                render: crate::player::RenderQuality::Detailed,
+                upscale: crate::player::Upscale::FullHd,
+                upscale_algorithm: crate::player::UpscaleAlgorithm::Fsr1,
+                nvidia_vsr: false,
+                deblock: 40,
+                low_latency: false,
+                codec: Some("AV1".into()),
+                proxy_for_source: true,
+                proxy: Some("http://127.0.0.1:8080".into()),
+                compressor: true,
+            },
+        }
+        .save_at(&p)
+        .unwrap();
+        let read: Preferences = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert_eq!(read.language.as_deref(), Some("es-MX"));
+        assert!(serde_json::from_str::<Preferences>("{}")
+            .unwrap()
+            .language
+            .is_none());
+        assert_eq!(read.engine, Engine::Hls);
+        assert_eq!(read.chat_width, 425.);
+        assert_eq!(read.navigation_expanded, Some(true));
+        assert_eq!(read.navigation_width, Some(235.));
+        assert!(!read.community_emotes);
+        assert_eq!(read.community_emote_use.get("emote"), Some(&3));
+        assert!(read.theater);
+        assert_eq!(read.hls.codec.as_deref(), Some("AV1"));
+        assert_eq!(read.hls.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(!read.hls.low_latency);
+        assert!(read.hls.proxy_for_source);
+        assert_eq!(read.hls.upscale, crate::player::Upscale::FullHd);
+        assert_eq!(
+            read.hls.upscale_algorithm,
+            crate::player::UpscaleAlgorithm::Fsr1
+        );
+        let previous: HlsSettings =
+            serde_json::from_str(r#"{"upscale":"FullHd","nvidia_vsr":true}"#).unwrap();
+        assert_eq!(
+            previous.upscale_algorithm,
+            crate::player::UpscaleAlgorithm::Standard
+        );
+        assert!(previous.nvidia_vsr);
+        assert_eq!(read.hls.deblock, 40);
+        assert!(read.hls.compressor);
+        assert_eq!(
+            serde_json::from_str::<Preferences>(r#"{"engine":"hls"}"#)
+                .unwrap()
+                .chat_width,
+            DEFAULT_CHAT_WIDTH
+        );
+        assert_eq!(
+            serde_json::from_str::<Preferences>(r#"{"minimize":"sound"}"#)
+                .unwrap()
+                .engine,
+            Engine::Web
+        );
+        assert!(read.minimize == Minimize::Pause);
+        fs::remove_file(p).unwrap();
+    }
+}
