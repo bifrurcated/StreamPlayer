@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="How Stream Player handles Twitch account data, chat, and files stored on your device.">
+  <title>Privacy Policy | Stream Player</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0;
+      font: 1rem/1.65 "Inter", system-ui, sans-serif;
+      overflow-wrap: break-word;
+    }
+    main { max-width: 68ch; margin: 3.5rem auto; padding: 0 1.25rem; }
+    h1 { margin: 0; font-size: clamp(2rem, 7vw, 3.25rem); line-height: 1.12; }
+    h2 { margin-block: 2rem 0.5rem; font-size: 1.25rem; line-height: 1.35; }
+    p { margin-block: 0.5rem 1rem; }
+    a { text-underline-offset: 0.15em; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Stream Player Privacy Policy</h1>
+    <p>Last updated <time datetime="2026-12-04">December 4, 2026</time></p>
+    <p>This policy describes how Stream Player, a Windows desktop app for watching Twitch, handles information.</p>
+
+    <h2>Watching streams and using chat</h2>
+    <p>When you browse, search, or watch content, Stream Player contacts Twitch and its content delivery servers. These services receive your IP address and information needed for the request, such as a search term, channel name, or video ID. Stream Player uses Microsoft Edge WebView2 to display the embedded Twitch player and chat. Twitch may use cookies or similar browser storage in that embedded experience.</p>
+    <p>If you send a chat message, Stream Player or the embedded chat sends it to Twitch. Your Twitch username and message are visible to people who can view that chat.</p>
+
+    <h2>Twitch account access</h2>
+    <p>You can watch public streams without signing in. If you sign in, Twitch handles authentication. Stream Player uses Twitch OAuth to identify your account, show channels you follow and emotes you can use, and support reading and sending chat messages within the permissions you grant.</p>
+    <p>Your OAuth session, including access and refresh tokens, is stored locally and protected by Windows Data Protection API (DPAPI). The embedded Twitch session uses a separate browser profile. Signing out removes the locally saved OAuth session and sends Twitch a request to revoke the access token. You can also revoke Stream Player's access in <a href="https://www.twitch.tv/settings/connections">Twitch Connections</a>.</p>
+
+    <h2>Third-party emotes and optional proxy</h2>
+    <p>If community emotes are enabled, Stream Player requests emote information and images from 7TV, BetterTTV, and FrankerFaceZ. Those services receive connection information such as your IP address and the requested channel or image identifiers. You can turn off community emotes in the app's settings.</p>
+    <p>If you use a build with native HLS playback and configure an HTTP proxy, the proxy operator can process the traffic routed through that proxy. You can remove the proxy address in the HLS settings.</p>
+
+    <h2>Files stored on your device</h2>
+    <p>Settings and cached images are stored on your device. Builds with local clip capture also store the clips you choose to save. In the portable version, app data is normally under <code>%LOCALAPPDATA%\StreamPlayer</code>. You can close Stream Player and remove locally stored files you no longer want. If you enable playback diagnostics, the app writes the log to the local file you select.</p>
+
+    <h2>Privacy questions</h2>
+    <p>For questions about this policy or how Stream Player handles data, use the <a href="https://github.com/bifrurcated/StreamPlayer/issues">Stream Player issue tracker</a>. Issues are public, so please keep account tokens, logs containing private information, and other personal details out of your post. GitHub handles visits to this policy page and the issue tracker under its own privacy practices.</p>
+  </main>
+</body>
+</html>
