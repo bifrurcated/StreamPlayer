@@ -12,7 +12,7 @@ mod chat;
 mod emotes;
 
 pub(crate) use about::{web_url, ChannelPanels, InfoPanel, ProfileLink};
-pub(crate) use auth::{AccountProfile, WebAuthorization, REDIRECT};
+pub(crate) use auth::{AccountProfile, REDIRECT};
 pub use catalog::{BroadcasterRole, Channel, ChannelWeek, Clip, ClipPage, Video, VideoPage};
 pub use chat::ChatMessage;
 pub use emotes::{Emote, EmoteSet};

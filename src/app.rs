@@ -15,7 +15,7 @@ use crate::{
     preferences::{Engine, Minimize, Preferences},
     services::{
         AccountProfile, Channel, ChannelPanels, ChannelWeek, ChatMessage, Clip, ClipPage, Emote,
-        EmoteSet, ProfileLink, Services, Video, VideoPage, WebAuthorization,
+        EmoteSet, ProfileLink, Services, Video, VideoPage,
     },
     twitch_page::TwitchPage,
     web_player::{AccountView, PlayerEvent, Quality, WebPlayer},
@@ -101,6 +101,7 @@ enum Event {
         Reply<crate::services::discovery::CategoryPage>,
     ),
     Replay(u64, Reply<crate::services::ReplayPage>),
+    FollowRefresh(u64, Reply<crate::services::discovery::CardPage>),
     Browse(
         browse::FeedKind,
         u64,
@@ -112,6 +113,7 @@ enum Event {
     ViewerCount(u64, Reply<Option<u64>>),
     Videos(u64, Reply<VideoPage>),
     Followers(u64, Option<u64>),
+    ChannelFollow(u64, Option<bool>),
     Clips(u64, ClipFilter, Reply<ClipPage>),
     ClipHistory(u64, Reply<(time::OffsetDateTime, Vec<Clip>)>),
     OldestClips(u64, Reply<Vec<Clip>>),
@@ -123,7 +125,6 @@ enum Event {
     CacheCleared(Reply<u64>),
     Badges(u64, HashMap<String, (String, String)>),
     Account(u64, bool, Reply<Option<String>>),
-    WebLogin(u64, AccountProfile, WebAuthorization),
     AccountViewDone(u64, Reply<()>),
 }
 
@@ -239,13 +240,14 @@ pub struct Desk {
     status: String,
     client_id: String,
     auth_status: String,
-    auth_view: Option<Rc<AccountView>>,
+    clearing_account_view: Option<Rc<AccountView>>,
     auth_window: VideoWindow,
     web_profile: Option<AccountProfile>,
+    pending_viewer_page: Option<drops::ViewerRequest>,
+    obsolete_web_profile: Option<AccountProfile>,
     proxy_input: String,
     proxy_for_source: bool,
     proxy_feedback: String,
-    auth_view_error: Option<String>,
     signing_out: bool,
     chat_open: bool,
     volume: f64,
@@ -340,12 +342,13 @@ impl Desk {
             ),
             language_picker: None,
             web_profile: services.web_profile(),
+            pending_viewer_page: None,
+            obsolete_web_profile: services.obsolete_web_profile(),
             proxy_input: prefs.hls.proxy.clone().unwrap_or_default(),
             proxy_for_source: prefs.hls.proxy_for_source,
             proxy_feedback: String::new(),
-            auth_view: None,
+            clearing_account_view: None,
             auth_window,
-            auth_view_error: None,
             signing_out: false,
             services,
             state,
@@ -762,6 +765,12 @@ impl Desk {
     fn open_account(&mut self) {
         self.page = Page::Account;
     }
+    fn open_twitch_chat(&mut self) {
+        let result =
+            TwitchPage::chat(&self.channel_login).and_then(|page| self.open_channel_viewer(page));
+        self.report(result);
+    }
+
     fn sign_in_for(&mut self, destination: Page) {
         if self.browse.after_login.is_none()
             && self.state.auth_cancel.is_none()
@@ -787,26 +796,14 @@ impl Desk {
             return;
         }
         let client = self.client_id.trim().to_owned();
+        let owner = self.auth_window.owner_handle();
         let flag = Arc::new(AtomicBool::new(false));
         self.state.auth_cancel = Some(flag.clone());
         self.state.account_epoch += 1;
         let id = self.state.account_epoch;
-        self.auth_view_error = None;
         self.auth_status.clear();
-        // Use an inactive profile until Twitch has verified the account.
-        let slot = match self.web_profile {
-            Some(AccountProfile::A) => AccountProfile::B,
-            _ => AccountProfile::A,
-        };
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.job(move |s| {
-            let result = s.sign_in(&client, slot, &flag, |request| {
-                tx.send(Event::WebLogin(id, slot, request))
-                    .map_err(|_| anyhow::anyhow!("{}", crate::i18n::text("Окно закрыто")))?;
-                ctx.request_repaint();
-                Ok(())
-            });
-            Event::Account(id, true, reply(result.map(Some)))
+            Event::Account(id, true, reply(s.sign_in(&client, &flag, owner).map(Some)))
         });
     }
 
@@ -814,9 +811,9 @@ impl Desk {
         if let Some(flag) = &self.state.auth_cancel {
             flag.store(true, Ordering::Release);
         }
-        self.auth_view.take();
         self.auth_status.clear();
         self.browse.after_login = None;
+        self.pending_viewer_page = None;
     }
 
     fn sign_out(&mut self) {
@@ -831,20 +828,21 @@ impl Desk {
         self.job(move |s| Event::Account(id, true, reply(s.sign_out().map(|_| None))));
     }
 
-    fn open_auth_view(
-        &mut self,
-        id: u64,
-        profile: AccountProfile,
-        request: Option<WebAuthorization>,
-    ) {
+    fn clear_web_profile(&mut self, id: u64, profile: AccountProfile) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let notify = move |result| {
+        let services = self.services.clone();
+        let notify = move |result: Result<()>| {
+            if result.is_ok() {
+                let services = services.clone();
+                std::thread::spawn(move || {
+                    let _ = services.forget_obsolete_web_profile(profile);
+                });
+            }
             let _ = tx.send(Event::AccountViewDone(id, reply(result)));
             ctx.request_repaint();
         };
-        let result = AccountView::open(self.auth_window.handle(), profile, request, notify.clone());
-        match result {
-            Ok(view) => self.auth_view = Some(view),
+        match AccountView::clear(self.auth_window.handle(), profile, notify.clone()) {
+            Ok(view) => self.clearing_account_view = Some(view),
             Err(e) => notify(Err(e)),
         }
     }
@@ -855,6 +853,7 @@ impl Desk {
             return;
         }
         self.web_profile = profile;
+        let clip = self.clip_view.take().map(|(clip, _)| clip);
         self.drops = drops::Drops::default();
         self.hls_chat.take();
         self.hls_chat_recovery = ChatRecovery::default();
@@ -866,7 +865,12 @@ impl Desk {
                 self.player.take();
             }
         }
+        if let Some(clip) = clip.filter(|_| self.page == Page::Clip) {
+            let result = self.play_clip(clip);
+            self.report(result);
+        }
     }
+
     fn receive(&mut self, ev: Event) -> Result<()> {
         let channel = self.state.channel_epoch;
         match ev {
@@ -887,6 +891,7 @@ impl Desk {
                 );
             }
             Event::Browse(kind, token, result) => self.browse.finish(kind, token, result),
+            Event::FollowRefresh(token, result) => self.browse.finish_follow_refresh(token, result),
             Event::SharedStreams(token, result) => self.finish_shared_streams(token, result),
             Event::Categories(feed, token, result) => {
                 self.browse.finish_categories(feed, token, result)
@@ -970,6 +975,11 @@ impl Desk {
                 self.state.next_viewer_refresh = Instant::now() + Duration::from_secs(30);
             }
             Event::Followers(id, total) if id == channel => self.channel_media.followers = total,
+            Event::ChannelFollow(id, following) if id == channel => {
+                if following.is_some() {
+                    self.channel_media.following = following;
+                }
+            }
             Event::ChannelPanels(id, result) if id == channel => {
                 self.channel_media.panels_loading = false;
                 self.channel_media.panels = Some(result);
@@ -1009,35 +1019,23 @@ impl Desk {
                 catalog.loading = false;
                 catalog.error = result.err();
             }
-            Event::WebLogin(id, slot, request)
-                if id == self.state.account_epoch
-                    && self
-                        .state
-                        .auth_cancel
-                        .as_ref()
-                        .is_some_and(|c| !c.load(Ordering::Acquire)) =>
-            {
-                self.open_auth_view(id, slot, Some(request));
-            }
             Event::AccountViewDone(id, result) if id == self.state.account_epoch => {
-                self.auth_view.take();
+                self.clearing_account_view.take();
                 if let Err(e) = result {
-                    if let Some(c) = &self.state.auth_cancel {
-                        self.auth_view_error = Some(e.clone());
-                        c.store(true, Ordering::Release);
-                    }
                     self.auth_status = e;
                 }
                 self.signing_out = false;
             }
             Event::Account(id, interactive, r) if id == self.state.account_epoch => {
-                let old_profile = self.web_profile;
+                let old_profile = self.web_profile.or(self.obsolete_web_profile.take());
                 let old_login = self.state.login.clone();
                 let refresh_web = interactive && matches!(&r, Ok(Some(_)));
-                if interactive {
-                    self.state.auth_cancel = None;
-                    self.auth_view.take();
-                }
+                let cancelled = interactive
+                    && self
+                        .state
+                        .auth_cancel
+                        .take()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire));
                 match r {
                     Ok(login) => {
                         let changed = login != self.state.login;
@@ -1060,7 +1058,9 @@ impl Desk {
                         }
                     }
                     Err(e) => {
-                        self.auth_status = self.auth_view_error.take().unwrap_or(e);
+                        if !cancelled {
+                            self.auth_status = e;
+                        }
                         if self.state.login != self.services.saved_login() {
                             self.browse.invalidate_account();
                             self.state.login = self.services.saved_login();
@@ -1078,7 +1078,7 @@ impl Desk {
                     });
                 } else if let Some(old) = old_profile.filter(|_| old_profile != self.web_profile) {
                     self.signing_out = true;
-                    self.open_auth_view(id, old, None);
+                    self.clear_web_profile(id, old);
                 } else {
                     self.signing_out = false;
                 }
@@ -1099,11 +1099,12 @@ impl Desk {
                 self.status = format!("{e:#}");
             }
         }
+        self.resume_viewer_page();
         if let Some((_, chat)) = &self.hls_chat {
             for event in chat.take_events() {
                 match event {
                     PlayerEvent::WebViewFailed(error) => self.hls_chat_failed(error),
-                    PlayerEvent::OpenViewerChat => self.sign_in_for(self.page),
+                    PlayerEvent::OpenViewerChat => self.open_twitch_chat(),
                     PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
                     PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
                     PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
@@ -1125,7 +1126,7 @@ impl Desk {
                             self.web_width_preview = Some(width);
                         }
                     }
-                    PlayerEvent::OpenViewerChat => self.sign_in_for(Page::Watch),
+                    PlayerEvent::OpenViewerChat => self.open_twitch_chat(),
                     PlayerEvent::WatchWheel(delta)
                         if self.page == Page::Watch && !self.multistream.active =>
                     {

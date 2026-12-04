@@ -59,6 +59,17 @@ pub(crate) struct DirectoryPage<T> {
 }
 pub(crate) type CardPage = DirectoryPage<ChannelCard>;
 
+fn prioritise_live(following: Vec<ChannelCard>, mut live: Vec<ChannelCard>) -> Vec<ChannelCard> {
+    let mut seen = HashSet::new();
+    live.retain(|card| seen.insert(card.login.to_ascii_lowercase()));
+    live.extend(
+        following
+            .into_iter()
+            .filter(|card| seen.insert(card.login.to_ascii_lowercase())),
+    );
+    live
+}
+
 fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
 }
@@ -122,7 +133,10 @@ fn next_cursor(value: &Value) -> Option<String> {
 
 impl Services {
     pub(super) fn discovery_query(&self, query: &str, variables: Value) -> Result<Value> {
-        ensure!(!crate::OFFICIAL_ONLY, "Internal Twitch API disabled in this build");
+        ensure!(
+            !crate::OFFICIAL_ONLY,
+            "Internal Twitch API disabled in this build"
+        );
         self.twitch_graphql(query, variables)
     }
 
@@ -327,6 +341,76 @@ impl Services {
     }
 
     pub(crate) fn following(&self, cursor: Option<&str>) -> Result<CardPage> {
+        let session = self.follow_credentials()?;
+        let mut page = self.followed_page(&session.user_id, cursor, 24)?;
+        let active = cursor
+            .is_none()
+            .then(|| self.followed_live(&session.user_id).ok())
+            .flatten();
+        if let Some(live) = active {
+            page.items = prioritise_live(page.items, live);
+        } else {
+            let ids: Vec<_> = page.items.iter().map(|card| card.id.clone()).collect();
+            self.add_live_streams(
+                &mut page.items,
+                ids.iter().map(|id| ("user_id", id.as_str())).collect(),
+            )?;
+        }
+        self.fill_missing_avatars(&mut page.items);
+        Ok(page)
+    }
+
+    pub(crate) fn refresh_following(
+        &self,
+        current: Vec<ChannelCard>,
+        count: usize,
+    ) -> Result<CardPage> {
+        let session = self.follow_credentials()?;
+        let want = count.max(24);
+        let mut items = Vec::new();
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        let mut cursors = HashSet::new();
+        loop {
+            let page = self.followed_page(
+                &session.user_id,
+                cursor.as_deref(),
+                (want - items.len()).min(100),
+            )?;
+            items.extend(
+                page.items
+                    .into_iter()
+                    .filter(|card| seen.insert(card.id.clone())),
+            );
+            cursor = page.cursor;
+            if items.len() >= want || cursor.is_none() {
+                break;
+            }
+            if !cursor
+                .as_ref()
+                .is_some_and(|next| cursors.insert(next.clone()))
+            {
+                cursor = None;
+                break;
+            }
+        }
+        let live = self.followed_live(&session.user_id)?;
+        let mut items = prioritise_live(items, live);
+        let avatars: HashMap<_, _> = current
+            .into_iter()
+            .filter(|card| !card.avatar.is_empty())
+            .map(|card| (card.id, card.avatar))
+            .collect();
+        for card in &mut items {
+            if let Some(avatar) = avatars.get(&card.id).filter(|_| card.avatar.is_empty()) {
+                card.avatar.clone_from(avatar);
+            }
+        }
+        self.fill_missing_avatars(&mut items);
+        Ok(CardPage { items, cursor })
+    }
+
+    fn follow_credentials(&self) -> Result<super::auth::Session> {
         let session = self.credentials()?;
         ensure!(
             session
@@ -338,41 +422,30 @@ impl Services {
                 "Войдите в Twitch ещё раз, чтобы разрешить чтение отслеживаемых каналов"
             )
         );
-        let mut params = vec![("user_id", session.user_id.as_str()), ("first", "24")];
+        Ok(session)
+    }
+
+    fn followed_page(&self, user_id: &str, cursor: Option<&str>, first: usize) -> Result<CardPage> {
+        let limit = first.to_string();
+        let mut params = vec![("user_id", user_id), ("first", limit.as_str())];
         if let Some(cursor) = cursor {
             params.push(("after", cursor));
         }
         let response = self.helix(Method::GET, "channels/followed", &params, None)?;
-        let mut items = Vec::new();
-        let mut user_ids = Vec::new();
-        for entry in entries(&response["data"])? {
-            user_ids.push((
-                "id",
-                entry["broadcaster_id"]
-                    .as_str()
-                    .context(crate::i18n::text("Twitch не передал ID канала"))?,
-            ));
-            items.push(ChannelCard {
-                id: string(entry, "broadcaster_id"),
-                login: string(entry, "broadcaster_login"),
-                name: string(entry, "broadcaster_name"),
-                ..Default::default()
-            });
-        }
-        let active = if cursor.is_none() {
-            self.followed_live(&session.user_id).ok()
-        } else {
-            None
-        };
-        if let Some(mut live) = active {
-            let seen: HashSet<_> = live.iter().map(|card| card.login.clone()).collect();
-            live.extend(items.into_iter().filter(|card| !seen.contains(&card.login)));
-            items = live;
-        } else {
-            let stream_ids = user_ids.iter().map(|(_, id)| ("user_id", *id)).collect();
-            self.add_live_streams(&mut items, stream_ids)?;
-        }
-        self.fill_missing_avatars(&mut items);
+        let items = entries(&response["data"])?
+            .iter()
+            .map(|entry| {
+                Ok(ChannelCard {
+                    id: entry["broadcaster_id"]
+                        .as_str()
+                        .context(crate::i18n::text("Twitch не передал ID канала"))?
+                        .to_owned(),
+                    login: string(entry, "broadcaster_login"),
+                    name: string(entry, "broadcaster_name"),
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(CardPage {
             items,
             cursor: next_cursor(&response["pagination"]),

@@ -9,6 +9,7 @@ use hls::{Resource, Segment};
 use reqwest::blocking::{Client, Response};
 use reqwest::{header, StatusCode};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{self, Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -22,6 +23,15 @@ const ACCESS_QUERY: &str = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be
 const MAX_PLAYLIST: u64 = 4 * 1024 * 1024;
 const MAX_SEGMENT: usize = 32 * 1024 * 1024;
 const READ_POLL: Duration = Duration::from_millis(50);
+pub(crate) const PARALLEL_SEGMENTS: usize = 4;
+const BANDWIDTH_SAMPLES: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveDelivery {
+    LowLatency,
+    Stable,
+    Parallel,
+}
 
 #[derive(Clone)]
 pub struct Variant {
@@ -348,7 +358,82 @@ struct Subscriber {
     tx: SyncSender<Vec<u8>>,
     cancel: Arc<AtomicBool>,
 }
+
+struct SegmentDownload {
+    started: Instant,
+    duration: Duration,
+    bytes: usize,
+    reported: bool,
+}
+
+impl SegmentDownload {
+    fn slow_bandwidth(&mut self, now: Instant, parallel: bool) -> Option<u64> {
+        let elapsed = now.saturating_duration_since(self.started);
+        // Prefetches can be paced by the encoder. Parallel groups contain only
+        // complete segments and can be assessed more quickly against playback time.
+        let deadline = if parallel {
+            self.duration + Duration::from_secs(2)
+        } else {
+            (self.duration * 2).max(Duration::from_secs(4))
+        };
+        if self.reported || elapsed < deadline {
+            return None;
+        }
+        self.reported = true;
+        Some(self.bandwidth(elapsed))
+    }
+
+    fn bandwidth(&self, elapsed: Duration) -> u64 {
+        let bits_per_second = self.bytes as u128 * 8_000 / elapsed.as_millis().max(1);
+        // Leave room for bitrate peaks and the next playlist request.
+        (bits_per_second * 4 / 5).min(u64::MAX as u128) as u64
+    }
+}
+
+#[derive(Default)]
+struct DownloadMonitor {
+    active: Option<SegmentDownload>,
+    completed_slow: Option<u64>,
+    sustained: VecDeque<u64>,
+    late_batches: usize,
+}
+
+impl DownloadMonitor {
+    fn finish(&mut self, now: Instant, parallel: bool, success: bool) {
+        let Some(mut sample) = self.active.take() else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(sample.started);
+        if let Some(slow) = sample.slow_bandwidth(now, parallel) {
+            self.completed_slow = Some(slow);
+        }
+        if !parallel {
+            return;
+        }
+        if !success || sample.reported || elapsed >= sample.duration {
+            self.sustained.clear();
+            self.late_batches += 1;
+            if self.late_batches == 2 && !sample.reported {
+                self.completed_slow = Some(sample.bandwidth(elapsed));
+            }
+        } else {
+            self.late_batches = 0;
+            if self.sustained.len() == BANDWIDTH_SAMPLES {
+                self.sustained.pop_front();
+            }
+            self.sustained.push_back(sample.bandwidth(elapsed));
+        }
+    }
+
+    fn sustained_bandwidth(&self) -> Option<u64> {
+        (self.sustained.len() == BANDWIDTH_SAMPLES)
+            .then(|| self.sustained.iter().copied().min())
+            .flatten()
+    }
+}
+
 struct Shared {
+    delivery: LiveDelivery,
     subscriber: Mutex<Option<Subscriber>>,
     resync: AtomicBool,
     archive: Option<Archive>,
@@ -357,10 +442,12 @@ struct Shared {
     archive_finished: AtomicBool,
     edge: AtomicI64,
     status: Mutex<String>,
+    download: Mutex<DownloadMonitor>,
 }
 impl Shared {
-    fn new(archive: Option<Archive>) -> Self {
+    fn new(archive: Option<Archive>, delivery: LiveDelivery) -> Self {
         Self {
+            delivery,
             subscriber: Mutex::new(None),
             resync: AtomicBool::new(false),
             archive,
@@ -369,10 +456,15 @@ impl Shared {
             archive_finished: AtomicBool::new(false),
             edge: AtomicI64::new(0),
             status: Mutex::new("Подключение…".into()),
+            download: Mutex::default(),
         }
     }
     fn subscribe(&self) -> Feed {
-        let (tx, rx) = sync_channel(128);
+        let (tx, rx) = sync_channel(if self.delivery == LiveDelivery::Parallel {
+            512
+        } else {
+            128
+        });
         let cancel = Arc::new(AtomicBool::new(false));
         let mut subscriber = self.subscriber.lock().unwrap();
         self.resync.store(false, Ordering::Release);
@@ -391,6 +483,28 @@ impl Shared {
     }
     fn status(&self, msg: impl Into<String>) {
         *self.status.lock().unwrap() = msg.into();
+    }
+
+    fn download_started(&self, duration: i64) {
+        self.download.lock().unwrap().active = Some(SegmentDownload {
+            started: Instant::now(),
+            duration: Duration::from_millis(duration as u64),
+            bytes: 0,
+            reported: false,
+        });
+    }
+
+    fn download_progress(&self, bytes: usize) {
+        if let Some(active) = &mut self.download.lock().unwrap().active {
+            active.bytes += bytes;
+        }
+    }
+
+    fn download_finished(&self, grouped: bool, success: bool) {
+        self.download
+            .lock()
+            .unwrap()
+            .finish(Instant::now(), grouped, success);
     }
 
     // Only invalidate the reader which saw the rejected bytes; a concurrent
@@ -420,20 +534,23 @@ impl LiveSession {
         variant: Variant,
         archive: bool,
     ) -> Result<(Self, Feed)> {
-        Self::start_with_options(http_client(None)?, login, variant, archive, true)
+        Self::start_with_options(
+            http_client(None)?,
+            login,
+            variant,
+            archive,
+            LiveDelivery::LowLatency,
+        )
     }
     pub fn start_with_options(
         client: HlsClient,
         login: String,
         variant: Variant,
         archive: bool,
-        low_latency: bool,
+        delivery: LiveDelivery,
     ) -> Result<(Self, Feed)> {
-        let shared = Arc::new(Shared::new(if archive {
-            Archive::new().ok()
-        } else {
-            None
-        }));
+        let archive = if archive { Archive::new().ok() } else { None };
+        let shared = Arc::new(Shared::new(archive, delivery));
         let feed = shared.subscribe();
         let (tx, rx) = sync_channel(3);
         if shared.archive.is_some() {
@@ -445,7 +562,7 @@ impl LiveSession {
         }
         let runner = shared.clone();
         thread::spawn(move || {
-            run(client, login, variant, &runner, tx, low_latency);
+            run(client, login, variant, &runner, tx);
             runner.finished.store(true, Ordering::Release);
             runner.subscriber.lock().unwrap().take();
         });
@@ -456,6 +573,18 @@ impl LiveSession {
     }
     pub fn take_resync(&self) -> bool {
         self.shared.resync.swap(false, Ordering::AcqRel)
+    }
+    pub fn take_slow_bandwidth(&self) -> Option<u64> {
+        let mut monitor = self.shared.download.lock().unwrap();
+        monitor.completed_slow.take().or_else(|| {
+            monitor.active.as_mut()?.slow_bandwidth(
+                Instant::now(),
+                self.shared.delivery == LiveDelivery::Parallel,
+            )
+        })
+    }
+    pub fn sustained_bandwidth(&self) -> Option<u64> {
+        self.shared.download.lock().unwrap().sustained_bandwidth()
     }
     pub fn rewind(&self, unix_ms: i64) -> Result<(i64, Feed)> {
         self.shared
@@ -543,6 +672,7 @@ impl Pump {
         s: &Segment,
         shared: &Shared,
         archive: &SyncSender<(Record, Vec<u8>)>,
+        completed: Option<Vec<u8>>,
     ) -> Result<()> {
         let map_changed = self.init_resource != s.init;
         if map_changed {
@@ -553,7 +683,11 @@ impl Pump {
             self.init = Arc::new(data);
             self.init_resource = s.init.clone();
         }
-        let mut body = fetch_resource(client, &s.resource)?;
+        let streaming = completed.is_none();
+        let mut body: Box<dyn Read> = match completed {
+            Some(bytes) => Box::new(Cursor::new(bytes)),
+            None => Box::new(fetch_resource(client, &s.resource)?),
+        };
         let gap = self
             .last_sequence
             .is_some_and(|n| n.checked_add(1) != Some(s.sequence));
@@ -624,6 +758,9 @@ impl Pump {
                 });
             }
             received += n;
+            if streaming {
+                shared.download_progress(n);
+            }
             if target.is_some() {
                 send_live(&mut target, block[..n].to_vec(), shared);
             }
@@ -652,6 +789,58 @@ impl Pump {
         }
         Ok(())
     }
+
+    fn batch(
+        &mut self,
+        client: &Client,
+        segments: &[Segment],
+        shared: &Shared,
+        archive: &SyncSender<(Record, Vec<u8>)>,
+    ) -> Result<()> {
+        shared.download_started(segments.iter().map(|segment| segment.duration).sum());
+        let result = if let [segment] = segments {
+            self.segment(client, segment, shared, archive, None)
+        } else {
+            thread::scope(|scope| {
+                let downloads: Vec<_> = segments
+                    .iter()
+                    .map(|segment| {
+                        scope.spawn(move || download_completed(client, &segment.resource, shared))
+                    })
+                    .collect();
+                for (segment, download) in segments.iter().zip(downloads) {
+                    let data = download.join().map_err(|_| {
+                        anyhow::anyhow!("{}", crate::i18n::text("Оборвана загрузка сегмента"))
+                    })??;
+                    if cancelled(&shared.stop) {
+                        break;
+                    }
+                    self.segment(client, segment, shared, archive, Some(data))?;
+                }
+                Ok(())
+            })
+        };
+        shared.download_finished(segments.len() > 1, result.is_ok());
+        result
+    }
+}
+
+fn download_completed(client: &Client, resource: &Resource, shared: &Shared) -> Result<Vec<u8>> {
+    let mut body = fetch_resource(client, resource)?;
+    let mut bytes = Vec::new();
+    let mut block = [0; 32 * 1024];
+    while !cancelled(&shared.stop) {
+        let n = body.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() + n > MAX_SEGMENT {
+            bail!("{}", crate::i18n::text("Ответ сервера слишком велик"));
+        }
+        bytes.extend_from_slice(&block[..n]);
+        shared.download_progress(n);
+    }
+    Ok(bytes)
 }
 
 fn send_live(target: &mut Option<Subscriber>, data: Vec<u8>, shared: &Shared) {
@@ -701,10 +890,11 @@ fn run(
     variant: Variant,
     shared: &Shared,
     archive: SyncSender<(Record, Vec<u8>)>,
-    low_latency: bool,
 ) {
     let mut url = variant.url.clone();
     let mut pump = Pump::new();
+    let parallel = shared.delivery == LiveDelivery::Parallel;
+    let batch = if parallel { PARALLEL_SEGMENTS } else { 1 };
     let mut failures = 0u32;
     let mut progress = Instant::now();
     while !cancelled(&shared.stop) {
@@ -712,7 +902,7 @@ fn run(
             let response = http(client.get(&url).send())?;
             let base = response.url().clone();
             let mut list = hls::playlist(&text_response(response)?, &base)?;
-            if !low_latency && !list.ended {
+            if shared.delivery != LiveDelivery::LowLatency && !list.ended {
                 list.segments.retain(|s| !s.prefetch);
                 if list.segments.len() > 1 {
                     list.segments.pop();
@@ -724,9 +914,11 @@ fn run(
                 }
                 bail!("{}", crate::i18n::text("Ожидание сегментов эфира"))
             }
-            // Open the first advertised prefetch immediately. Normal HLS starts
-            // at the latest complete segment. Next refresh continues by sequence.
-            let start = next_segment(&list.segments, pump.last_sequence, pump.last_start);
+            let mut start = next_segment(&list.segments, pump.last_sequence, pump.last_start);
+            if parallel && pump.last_sequence.is_none() {
+                // Start behind the edge so several completed segments can fill the cache.
+                start = start.saturating_sub(2 * PARALLEL_SEGMENTS - 1);
+            }
             let target = list.segments.last().unwrap().duration as u64;
             if start == list.segments.len()
                 && !list.ended
@@ -737,19 +929,30 @@ fn run(
                     crate::i18n::text("Сервер перестал обновлять плейлист")
                 )
             }
-            for segment in &list.segments[start..] {
+            let ready = &list.segments[start..];
+            let delay = (target / 4).clamp(150, 1000);
+            if parallel
+                && !list.ended
+                && list.segments.len() >= batch
+                && ready.len() < batch
+                && progress.elapsed() < Duration::from_millis(target * batch as u64)
+            {
+                return Ok((false, delay));
+            }
+            let ready = if parallel && !list.ended && ready.len() >= batch {
+                &ready[..ready.len() / batch * batch]
+            } else {
+                ready
+            };
+            for segments in ready.chunks(batch) {
                 if cancelled(&shared.stop) {
                     return Ok((true, 0));
                 }
-                pump.segment(&client, segment, shared, &archive)?;
+                pump.batch(&client, segments, shared, &archive)?;
                 progress = Instant::now();
             }
-            let delay = if start < list.segments.len() && list.segments.last().unwrap().prefetch {
-                25
-            } else {
-                (target / 4).clamp(150, 1000)
-            };
-            Ok((list.ended, delay))
+            let prefetch = !ready.is_empty() && list.segments.last().unwrap().prefetch;
+            Ok((list.ended, if prefetch { 25 } else { delay }))
         })();
         match update {
             Ok((true, _)) => {
@@ -791,6 +994,49 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn slow_segment_can_report_bandwidth_before_the_download_finishes() {
+        let now = Instant::now();
+        let mut timed = SegmentDownload {
+            started: now,
+            duration: Duration::from_secs(2),
+            bytes: 200_000,
+            reported: false,
+        };
+        assert_eq!(
+            timed.slow_bandwidth(now + Duration::from_secs(3), false),
+            None
+        );
+        assert_eq!(
+            timed.slow_bandwidth(now + Duration::from_secs(4), false),
+            Some(320_000)
+        );
+        assert_eq!(
+            timed.slow_bandwidth(now + Duration::from_secs(5), false),
+            None
+        );
+    }
+
+    #[test]
+    fn parallel_bandwidth_requires_three_consecutive_batches_that_finish_on_time() {
+        let now = Instant::now();
+        let mut monitor = DownloadMonitor::default();
+        let mut record = |seconds, bytes| {
+            monitor.active = Some(SegmentDownload {
+                started: now,
+                duration: Duration::from_secs(8),
+                bytes,
+                reported: false,
+            });
+            monitor.finish(now + Duration::from_secs(seconds), true, true);
+            monitor.sustained_bandwidth()
+        };
+        assert_eq!(record(4, 600_000), None);
+        assert_eq!(record(4, 500_000), None);
+        assert_eq!(record(4, 580_000), Some(800_000));
+        assert_eq!(record(9, 500_000), None);
+    }
 
     fn request_line(socket: &std::net::TcpStream) -> String {
         let mut lines = BufReader::new(socket).lines();
@@ -867,8 +1113,14 @@ mod tests {
             url: "http://live.invalid/list".into(),
             bandwidth: 1,
         };
-        let (_session, mut feed) =
-            LiveSession::start_with_options(client, "test".into(), v, false, true).unwrap();
+        let (_session, mut feed) = LiveSession::start_with_options(
+            client,
+            "test".into(),
+            v,
+            false,
+            LiveDelivery::LowLatency,
+        )
+        .unwrap();
         done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let mut bytes = [0; 9];
         feed.read_exact(&mut bytes).unwrap();
@@ -876,8 +1128,66 @@ mod tests {
     }
 
     #[test]
+    fn parallel_hls_downloads_four_segments_and_feeds_them_in_playlist_order() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let (sent, served) = channel();
+        thread::spawn(move || {
+            let (mut list, _) = listener.accept().unwrap();
+            assert_eq!(request_line(&list), "GET /list HTTP/1.1");
+            let reply = |socket: &mut std::net::TcpStream, body: &str| {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            };
+            reply(
+                &mut list,
+                "#EXTM3U\n#EXTINF:2,\n/1\n#EXTINF:2,\n/2\n#EXTINF:2,\n/3\n#EXTINF:2,\n/4\n#EXT-X-ENDLIST\n",
+            );
+            let mut sockets: Vec<_> = (0..PARALLEL_SEGMENTS)
+                .map(|_| {
+                    let (socket, _) = listener.accept().unwrap();
+                    let line = request_line(&socket);
+                    let number = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .trim_start_matches('/')
+                        .to_owned();
+                    (number, socket)
+                })
+                .collect();
+            sockets.sort_by(|a, b| b.0.cmp(&a.0));
+            for (number, mut socket) in sockets {
+                reply(&mut socket, &number);
+            }
+            sent.send(()).unwrap();
+        });
+        let mut variants = hls::variants(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=240000,RESOLUTION=284x160\n/list\n",
+            &base,
+        )
+        .unwrap();
+        let (_session, mut feed) = LiveSession::start_with_options(
+            http_client(None).unwrap(),
+            "test".into(),
+            variants.remove(0),
+            false,
+            LiveDelivery::Parallel,
+        )
+        .unwrap();
+        served.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut bytes = Vec::new();
+        feed.read_to_end(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"1234");
+    }
+
+    #[test]
     fn overflowing_reader_is_closed_before_next_segment() {
-        let shared = Shared::new(None);
+        let shared = Shared::new(None, LiveDelivery::LowLatency);
         let mut stuck = shared.subscribe();
         let mut sender = shared.subscriber.lock().unwrap().clone();
         let stale = stuck.cancel_handle();

@@ -12,6 +12,14 @@ impl TwitchPage {
         Self(Url::parse("https://www.twitch.tv/drops/inventory").unwrap())
     }
 
+    pub fn notifications() -> Self {
+        Self(Url::parse("https://www.twitch.tv/settings/notifications").unwrap())
+    }
+
+    pub fn bits() -> Self {
+        Self(Url::parse("https://www.twitch.tv/bits").unwrap())
+    }
+
     pub fn channel(login: &str) -> Result<Self> {
         ensure!(
             !login.is_empty()
@@ -25,6 +33,32 @@ impl TwitchPage {
         Ok(Self(Url::parse(&format!(
             "https://www.twitch.tv/{}",
             login.to_ascii_lowercase()
+        ))?))
+    }
+
+    pub fn about(login: &str) -> Result<Self> {
+        let mut channel = Self::channel(login)?;
+        channel
+            .0
+            .path_segments_mut()
+            .expect("Twitch channel URL")
+            .push("about");
+        Ok(channel)
+    }
+
+    pub fn chat(login: &str) -> Result<Self> {
+        let channel = Self::channel(login)?;
+        Ok(Self(Url::parse(&format!(
+            "https://www.twitch.tv/popout{}/chat",
+            channel.0.path()
+        ))?))
+    }
+
+    pub fn subscriptions(login: &str) -> Result<Self> {
+        let channel = Self::channel(login)?;
+        Ok(Self(Url::parse(&format!(
+            "https://www.twitch.tv/subs{}",
+            channel.0.path()
         ))?))
     }
 
@@ -55,7 +89,7 @@ impl TwitchPage {
     }
 }
 
-pub(crate) fn open_https_link(url: &Url) -> Result<()> {
+fn validate_https_link(url: &Url) -> Result<()> {
     ensure!(
         url.scheme() == "https"
             && url.host_str().is_some()
@@ -64,6 +98,11 @@ pub(crate) fn open_https_link(url: &Url) -> Result<()> {
         "{}",
         crate::i18n::text("Недопустимый адрес сайта")
     );
+    Ok(())
+}
+
+pub(crate) fn open_https_link(url: &Url) -> Result<()> {
+    validate_https_link(url)?;
     let wide: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
     let result = unsafe {
         ShellExecuteW(
@@ -100,12 +139,26 @@ mod tests {
             "https://www.twitch.tv/grimmi"
         );
         assert_eq!(
+            TwitchPage::chat("Grimmi").unwrap().as_str(),
+            "https://www.twitch.tv/popout/grimmi/chat"
+        );
+        assert_eq!(
             TwitchPage::video("123", 3665.9).unwrap().as_str(),
             "https://www.twitch.tv/videos/123?t=1h1m5s"
         );
         for invalid in ["", "../login", "x/y", "x?token=1", "evil.org"] {
             assert!(TwitchPage::channel(invalid).is_err());
+            assert!(TwitchPage::about(invalid).is_err());
+            assert!(TwitchPage::subscriptions(invalid).is_err());
         }
         assert!(TwitchPage::video("123", f64::NAN).is_err());
+        assert_eq!(
+            TwitchPage::about("Grimmi").unwrap().as_str(),
+            "https://www.twitch.tv/grimmi/about"
+        );
+        assert_eq!(
+            TwitchPage::subscriptions("Krabick").unwrap().as_str(),
+            "https://www.twitch.tv/subs/krabick"
+        );
     }
 }

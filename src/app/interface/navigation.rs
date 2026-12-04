@@ -221,19 +221,22 @@ fn row_labels(ui: &egui::Ui, rect: Rect, name: &str, subtitle: &str, gutter: f32
 
 impl Desk {
     fn submit_header_search(&mut self) {
+        let query = std::mem::take(&mut self.input);
         if self.searching_categories() {
-            self.open_catalog_search(self.input.clone());
+            self.open_catalog_search(&query);
         } else {
             self.browse.show_categories = false;
-            self.submit_search();
+            self.submit_search(&query);
         }
     }
 
     fn open_suggestion(&mut self, suggestion: &Suggestion) {
+        let query = std::mem::take(&mut self.input);
+        self.browse.selected = None;
         match suggestion {
             Suggestion::Channel(card) => self.open_card(card),
             Suggestion::Category(game) => {
-                self.open_catalog_search(self.input.clone());
+                self.open_catalog_search(&query);
                 self.open_category(game.clone());
             }
         }

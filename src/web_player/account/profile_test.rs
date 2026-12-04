@@ -31,7 +31,7 @@ fn pump_until(mut ready: impl FnMut() -> bool) {
 fn cleared_account(hwnd: isize) -> Rc<AccountView> {
     let done = Rc::new(RefCell::new(None));
     let result = done.clone();
-    let account = AccountView::open(hwnd, AccountProfile::A, None, move |r| {
+    let account = AccountView::clear(hwnd, AccountProfile::A, move |r| {
         result.replace(Some(r));
     })
     .unwrap();
@@ -166,147 +166,6 @@ fn hls_guest_chat_loads_in_a_standalone_webview() {
 }
 
 #[test]
-#[ignore = "requires Twitch, WebView2 and a fresh test LOCALAPPDATA"]
-fn shared_oauth_opens_twitch_and_returns_to_the_original_request() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, IsWindowVisible, ShowWindow, SW_SHOWNA, WS_CHILD,
-        WS_CLIPCHILDREN,
-    };
-    let hwnd = isolated_window();
-    let surface = unsafe {
-        ShowWindow(hwnd, SW_SHOWNA);
-        CreateWindowExW(
-            0,
-            w!("STATIC").as_ptr(),
-            std::ptr::null(),
-            WS_CHILD | WS_CLIPCHILDREN,
-            24,
-            24,
-            460,
-            420,
-            hwnd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert!(!surface.is_null());
-    assert_eq!(unsafe { IsWindowVisible(surface) }, 0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let services = crate::services::Services::new().unwrap();
-        services.sign_in(
-            "gvelwlmsl2d1fkw4cjz9kbfkegcqg7",
-            AccountProfile::A,
-            &std::sync::atomic::AtomicBool::new(false),
-            |request| tx.send(request).map_err(|_| anyhow::anyhow!("closed")),
-        )
-    });
-    let request = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let state = request
-        .url
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .unwrap()
-        .1
-        .into_owned();
-    let error = Rc::new(RefCell::new(None));
-    let errors = error.clone();
-    let account = AccountView::open(
-        surface as isize,
-        AccountProfile::A,
-        Some(request),
-        move |r| {
-            if let Err(e) = r {
-                errors.replace(Some(e.to_string()));
-            }
-        },
-    )
-    .unwrap();
-    pump_until(|| account.controller.borrow().is_some() || error.borrow().is_some());
-    assert!(error.borrow().is_none(), "{error:?}");
-    eprintln!("Login controller created");
-    let view = unsafe {
-        account
-            .controller
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .CoreWebView2()
-            .unwrap()
-    };
-    unsafe {
-        ShowWindow(surface, SW_SHOWNA);
-    }
-    account.resize().unwrap();
-    pump_until(|| account.login_ready() || error.borrow().is_some());
-    assert!(error.borrow().is_none(), "{error:?}");
-    eprintln!("Twitch navigation completed");
-    let controller = account.controller.borrow().as_ref().unwrap().clone();
-    let mut visible = BOOL::default();
-    let mut bounds = RECT::default();
-    unsafe {
-        controller.IsVisible(&mut visible).unwrap();
-        controller.Bounds(&mut bounds).unwrap();
-    }
-    assert!(visible.as_bool());
-    assert_eq!((bounds.right, bounds.bottom), (460, 420));
-    let script_result = Rc::new(RefCell::new(None));
-    let started = Instant::now();
-    loop {
-        let ready = script_result.clone();
-        let probe =
-            webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
-                ready.replace(Some(status.map(|_| value)));
-                Ok(())
-            }));
-        // Twitch renders the form asynchronously. Check only page metadata and field geometry.
-        unsafe {
-            view.ExecuteScript(
-                w!("({host:location.hostname,path:location.pathname,title:document.title,viewport:innerWidth,text:document.body?.innerText.length,inputs:document.querySelectorAll('input').length,visible:[...document.querySelectorAll('input')].some(i => i.type !== 'hidden' && i.getBoundingClientRect().width > 0 && i.getBoundingClientRect().height > 0)})"),
-                &probe,
-            ).unwrap();
-        }
-        pump_until(|| script_result.borrow().is_some());
-        let value = script_result
-            .take()
-            .unwrap()
-            .expect("Read Twitch form geometry");
-        let page: serde_json::Value = serde_json::from_str(&value).unwrap();
-        if page["visible"] == true && page["viewport"].as_u64().unwrap_or_default() > 200 {
-            eprintln!("Twitch sign-in fields visible at normal viewport");
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(12),
-            "Login form missing: {page}"
-        );
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    // Exercise the same callback as Twitch without authorizing a real viewer account.
-    let redirect = format!(
-        "{}?error=access_denied&state={state}",
-        crate::services::REDIRECT
-    );
-    unsafe {
-        view.Navigate(&HSTRING::from(redirect)).unwrap();
-    }
-    pump_until(|| worker.is_finished());
-    assert!(worker
-        .join()
-        .unwrap()
-        .unwrap_err()
-        .to_string()
-        .contains("access_denied"));
-    drop(controller);
-    drop(view);
-    drop(account);
-    unsafe {
-        DestroyWindow(hwnd);
-    }
-}
-
-#[test]
 #[ignore = "requires the Windows WebView2 runtime and a fresh LOCALAPPDATA under target"]
 fn account_and_player_share_only_the_selected_profile() {
     use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -392,7 +251,7 @@ fn guest_viewer_opens_selected_twitch_channel() {
         result.replace(Some(r));
     })
     .unwrap();
-    pump_until(|| done.borrow().is_some() || viewer.retry_needed());
+    pump_until(|| done.borrow().is_some());
     done.take()
         .expect("WebView2 failed to load Twitch")
         .unwrap();

@@ -57,6 +57,7 @@ impl<T: Default> Cards<T> {
 }
 
 pub(super) const SIDEBAR_PAGE_SIZE: usize = 5;
+const FOLLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Browse {
@@ -65,6 +66,8 @@ pub(super) struct Browse {
     home: Cards,
     related: Cards,
     following: Cards,
+    pub next_follow_refresh: Option<Instant>,
+    follow_read_count: usize,
     search: Cards,
     pub hints: Cards,
     pub category_hints: Cards<CategoryCard>,
@@ -171,6 +174,8 @@ impl Browse {
     }
     pub fn invalidate_account(&mut self) {
         self.following = Cards::default();
+        self.next_follow_refresh = None;
+        self.follow_read_count = 0;
         self.related = Cards::default();
         self.sidebar_followed = 0;
         self.sidebar_recommended = 0;
@@ -193,10 +198,38 @@ impl Browse {
             }
         }
         let cards = self.list_mut(kind);
+        if cards.request != token {
+            return;
+        }
+        let appended = cards.cursor.is_some();
+        let ok = result.is_ok();
         cards.finish(token, result, |c| c.login.to_ascii_lowercase());
         if kind == FeedKind::Following {
             cards.items.sort_by_key(|card| !card.live);
+            if ok {
+                self.follow_read_count = if appended {
+                    self.follow_read_count + 24
+                } else {
+                    24
+                };
+            }
+            self.next_follow_refresh = Some(Instant::now() + FOLLOW_REFRESH_INTERVAL);
         }
+    }
+
+    pub(super) fn finish_follow_refresh(&mut self, token: u64, result: Reply<CardPage>) {
+        let list = &mut self.following;
+        if list.request != token {
+            return;
+        }
+        list.loading = false;
+        if let Ok(page) = result {
+            list.items = page.items;
+            list.cursor = page.cursor;
+            list.error = None;
+            list.loaded = true;
+        }
+        self.next_follow_refresh = Some(Instant::now() + FOLLOW_REFRESH_INTERVAL);
     }
     fn category_list(&mut self, feed: CategoryFeed) -> &mut Cards<CategoryCard> {
         match feed {
@@ -312,21 +345,19 @@ impl Desk {
         self.browse.catalog_visible = self.browse.catalog_visible.max(24);
         self.page = Page::Categories;
     }
-    pub(super) fn open_catalog_search(&mut self, query: String) {
+    pub(super) fn open_catalog_search(&mut self, query: &str) {
         if query.trim().is_empty() {
             self.open_categories_page();
             return;
         }
-        self.input = query;
         self.browse.show_categories = true;
-        self.submit_search();
+        self.submit_search(query);
     }
     pub(super) fn open_category(&mut self, game: CategoryCard) {
         self.browse.popup = false;
-        self.browse.category_origin = if self.page == Page::Search {
-            Page::Search
-        } else {
-            Page::Categories
+        self.browse.category_origin = match self.page {
+            Page::Search | Page::Watch => self.page,
+            _ => Page::Categories,
         };
         self.browse.category = Some(game);
         self.browse.category_streams = Cards::default();
@@ -354,14 +385,15 @@ impl Desk {
         matches!(self.page, Page::Categories | Page::Category)
             || (self.page == Page::Search && self.browse.show_categories)
     }
-    pub(super) fn submit_search(&mut self) {
+    pub(super) fn submit_search(&mut self, query: &str) {
         self.browse.popup = false;
-        let term = search_term(&self.input);
+        self.browse.selected = None;
+        let term = search_term(query);
         if term.is_empty() {
             return;
         }
         if crate::OFFICIAL_ONLY && self.state.login.is_none() && !self.searching_categories() {
-            if let Ok(login) = channel_input(&self.input) {
+            if let Ok(login) = channel_input(query) {
                 self.open_channel(&login);
                 return;
             }
@@ -410,11 +442,29 @@ impl Desk {
     pub(super) fn connect_following(&mut self) {
         self.sign_in_for(Page::Following);
     }
+    fn refresh_following(&mut self) {
+        self.browse.token += 1;
+        let token = self.browse.token;
+        self.browse.following.request = token;
+        self.browse.following.loading = true;
+        let current = self.browse.following.items.clone();
+        let count = self.browse.follow_read_count;
+        self.job(move |s| Event::FollowRefresh(token, reply(s.refresh_following(current, count))));
+    }
+
     pub(super) fn poll_browse(&mut self) {
         if !self.fullscreen && !self.window.is_minimized() {
             let follows = self.services.can_read_follows();
             if follows && !self.browse.following.loaded && !self.browse.following.loading {
                 self.fetch_cards(FeedKind::Following, false);
+            } else if follows
+                && !self.browse.following.loading
+                && self
+                    .browse
+                    .next_follow_refresh
+                    .is_some_and(|next| next <= Instant::now())
+            {
+                self.refresh_following();
             }
             if follows
                 && !self.browse.following.items.is_empty()
@@ -474,6 +524,70 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn following_refresh_replaces_outdated_rows_and_keeps_sidebar_expansion() {
+        let mut browse = Browse::default();
+        browse.expand_sidebar(FeedKind::Following);
+        browse.following.begin(1, false);
+        let row = |login: &str| ChannelCard {
+            login: login.into(),
+            ..Default::default()
+        };
+        browse.finish(
+            FeedKind::Following,
+            1,
+            Ok(CardPage {
+                items: vec![row("before")],
+                cursor: Some("first".into()),
+            }),
+        );
+        assert_eq!(browse.follow_read_count, 24);
+        browse.following.begin(2, true);
+        browse.finish(
+            FeedKind::Following,
+            2,
+            Ok(CardPage {
+                items: vec![row("older")],
+                cursor: None,
+            }),
+        );
+        assert_eq!(browse.follow_read_count, 48);
+        browse.following.request = 3;
+        browse.following.loading = true;
+        browse.finish_follow_refresh(3, Err("Temporary error".into()));
+        assert_eq!(browse.following.items.len(), 2);
+        assert!(!browse.following.loading);
+        browse.following.request = 4;
+        browse.finish_follow_refresh(
+            4,
+            Ok(CardPage {
+                items: vec![row("new"), row("older")],
+                cursor: Some("next".into()),
+            }),
+        );
+        assert_eq!(
+            browse
+                .home_follows(10)
+                .iter()
+                .map(|card| card.login.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "older"]
+        );
+        assert_eq!(browse.sidebar_limit(FeedKind::Following), 10);
+        assert_eq!(browse.following.cursor.as_deref(), Some("next"));
+        assert_eq!(browse.follow_read_count, 48);
+
+        browse.invalidate_account();
+        browse.finish_follow_refresh(
+            4,
+            Ok(CardPage {
+                items: vec![row("stale")],
+                cursor: None,
+            }),
+        );
+        assert!(browse.following.items.is_empty());
+    }
     #[test]
     fn top_categories_and_search_keep_independent_pages_and_discard_old_account_results() {
         let mut browse = Browse::default();

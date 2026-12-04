@@ -1,3 +1,6 @@
+use super::watch_details::{
+    action_row_width, channel_action_row, channel_buttons, channel_header_layout,
+};
 use super::*;
 use crate::app::channel_media::{clip_matches, ClipDates, ClipPeriod, ClipSort};
 use crate::i18n::short_date as date_text;
@@ -394,18 +397,21 @@ impl Desk {
             return None;
         }
         let Some(channel) = self.state.channel.clone() else {
-            if crate::OFFICIAL_ONLY && self.state.login.is_none() && !self.channel_login.is_empty() {
+            if !self.channel_login.is_empty() {
+                self.channel_header(ui, None);
+                if self.page != Page::Channel {
+                    return None;
+                }
+            }
+            if crate::OFFICIAL_ONLY && self.state.login.is_none() && !self.channel_login.is_empty()
+            {
                 egui::ScrollArea::vertical()
                     .id_salt("guest-channel-about")
                     .show(ui, |ui| self.channel_about(ui, None));
                 return None;
             }
-            ui.heading(if self.channel_login.is_empty() {
-                crate::i18n::text("Канал")
-            } else {
-                &self.channel_login
-            });
             if self.channel_login.is_empty() {
+                ui.heading(crate::i18n::text("Канал"));
                 secondary(
                     ui,
                     crate::i18n::text("Выберите канал на главной или в поиске."),
@@ -421,7 +427,11 @@ impl Desk {
             return None;
         };
         self.load_channel_followers(&channel.id);
-        self.channel_header(ui, &channel);
+        self.check_channel_follow(&channel);
+        self.channel_header(ui, Some(&channel));
+        if self.page != Page::Channel {
+            return None;
+        }
         if let Some(tab) = channel_tabs(ui, self.channel_tab) {
             self.channel_tab = tab;
         }
@@ -442,41 +452,81 @@ impl Desk {
         None
     }
 
-    fn channel_header(&mut self, ui: &mut egui::Ui, channel: &Channel) {
-        inset(PANEL, 14).corner_radius(10).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                self.art.image(ui, &channel.avatar_url, 64.);
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let name = channel_display_name(ui.ctx(), &channel.name, &channel.login);
-                        ui.label(RichText::new(name).strong().size(25.));
-                        broadcaster_badge(ui, channel);
+    fn channel_header(&mut self, ui: &mut egui::Ui, channel: Option<&Channel>) {
+        let t = crate::i18n::text;
+        let followed = self.follows_selected_channel();
+        let [follow, notifications, _, gift, subscribe] = channel_buttons(followed, true);
+        let buttons = if followed {
+            &[follow, notifications, gift, subscribe][..]
+        } else {
+            &[follow, gift, subscribe][..]
+        };
+        let width = action_row_width(ui, buttons, true);
+        let mut action = None;
+        let mut watch = false;
+        let login = &self.channel_login;
+        let followers = self.channel_media.followers;
+        inset(BASE, 14).corner_radius(10).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.;
+            channel_header_layout(
+                ui,
+                width,
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (avatar, _) = ui.allocate_exact_size(Vec2::splat(64.), Sense::hover());
+                        if !self.art.cover_rounded(
+                            ui,
+                            channel.map_or("", |ch| ch.avatar_url.as_str()),
+                            avatar,
+                            32,
+                        ) {
+                            ui.painter().circle_filled(avatar.center(), 32., RAIL);
+                            Icon::User.paint(
+                                ui.painter(),
+                                Rect::from_center_size(avatar.center(), Vec2::splat(25.)),
+                                FAINT,
+                            );
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let name = channel.map_or(login.as_str(), |ch| {
+                                    channel_display_name(ui.ctx(), &ch.name, &ch.login)
+                                });
+                                ui.add(
+                                    egui::Label::new(RichText::new(name).strong().size(24.))
+                                        .truncate(),
+                                );
+                                if let Some(channel) = channel {
+                                    broadcaster_badge(ui, channel);
+                                }
+                            });
+                            secondary(
+                                ui,
+                                followers.map_or_else(
+                                    || format!("@{login}"),
+                                    |count| crate::i18n::format("{0} фолловеров", &[number(count)]),
+                                ),
+                            );
+                            if channel.is_some_and(|ch| ch.stream_id.is_some()) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(LIVE_RED, t("● В эфире"));
+                                    watch = ui.link(t("Смотреть эфир")).clicked();
+                                });
+                            }
+                        });
                     });
-                    let profile = self.channel_media.followers.map_or_else(
-                        || format!("@{}", channel.login),
-                        |n| {
-                            crate::i18n::format(
-                                "@{0} · {1} фолловеров",
-                                &[channel.login.clone(), number(n)],
-                            )
-                        },
-                    );
-                    secondary(ui, profile);
-                });
-                if channel.stream_id.is_some() {
-                    ui.colored_label(
-                        LIVE_RED,
-                        RichText::new(crate::i18n::text("● В эфире")).strong(),
-                    );
-                    if primary(ui, crate::i18n::text("Смотреть эфир")).clicked() {
-                        self.watch_channel_live(channel);
-                    }
-                }
-                if let Ok(page) = TwitchPage::channel(&channel.login) {
-                    ui.hyperlink_to(crate::i18n::text("Канал на Twitch ↗"), page.as_str());
-                }
-            });
+                },
+                |ui| action = channel_action_row(ui, buttons, true),
+            );
         });
+        if let Some(action) = action {
+            self.open_channel_action(ui, action);
+        }
+        if watch {
+            if let Some(channel) = channel {
+                self.watch_channel_live(channel);
+            }
+        }
         ui.add_space(6.);
     }
 

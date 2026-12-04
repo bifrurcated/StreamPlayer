@@ -5,7 +5,7 @@
          IgnorableNamespaces="uap rescap">
   <Identity Name="" Publisher="" Version="" ProcessorArchitecture="x64" />
   <Properties>
-    <DisplayName>Stream Player</DisplayName>
+    <DisplayName>TW Stream Player</DisplayName>
     <PublisherDisplayName />
     <Logo>StoreAssets\StoreLogo.png</Logo>
   </Properties>
@@ -46,7 +46,7 @@
   </Dependencies>
   <Applications>
     <Application Id="StreamPlayer" Executable="stream-player.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Stream Player" Description="Stream Player"
+      <uap:VisualElements DisplayName="TW Stream Player" Description="TW Stream Player"
                           Square150x150Logo="StoreAssets\Square150.png" Square44x44Logo="StoreAssets\Square44.png"
                           BackgroundColor="transparent" />
     </Application>

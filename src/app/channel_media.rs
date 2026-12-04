@@ -382,6 +382,8 @@ pub(super) struct ChannelMedia {
     pub panels_loading: bool,
     pub followers: Option<u64>,
     pub followers_requested: bool,
+    pub following: Option<bool>,
+    pub next_follow_check: Option<Instant>,
     pub clip_filter: ClipFilter,
     pub clip_sort: ClipSort,
     pub clip_query: String,
@@ -403,6 +405,8 @@ impl Default for ChannelMedia {
             panels_loading: false,
             followers: None,
             followers_requested: false,
+            following: None,
+            next_follow_check: None,
             clip_filter: ClipFilter::default(),
             clip_sort: ClipSort::default(),
             clip_query: String::new(),
@@ -447,6 +451,22 @@ impl Desk {
         self.job(move |s| {
             Event::Followers(id, s.channel_followers(&channel, &login).ok().flatten())
         });
+    }
+
+    pub(super) fn check_channel_follow(&mut self, channel: &Channel) {
+        let now = Instant::now();
+        if !self.services.can_read_follows()
+            || self
+                .channel_media
+                .next_follow_check
+                .is_some_and(|next| next > now)
+        {
+            return;
+        }
+        self.channel_media.next_follow_check = Some(now + Duration::from_secs(25));
+        let broadcaster = channel.id.clone();
+        let epoch = self.state.channel_epoch;
+        self.job(move |s| Event::ChannelFollow(epoch, s.follows_channel(&broadcaster).ok()));
     }
 
     pub(super) fn load_oldest_clips(&mut self, channel: &Channel) {

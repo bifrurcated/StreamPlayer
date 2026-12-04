@@ -1,5 +1,4 @@
 use super::{controller::create_environment, AccountProfile, Apartment, HWND, RECT};
-use crate::services::WebAuthorization;
 use crate::twitch_page::TwitchPage;
 use anyhow::{Context, Result};
 use std::{
@@ -20,7 +19,6 @@ use windows::{
 
 enum Purpose {
     Clear,
-    Login(WebAuthorization),
     Viewer(TwitchPage),
 }
 
@@ -31,27 +29,18 @@ pub(crate) struct AccountView {
     purpose: Purpose,
     last_navigation: Cell<Option<u64>>,
     auto_retried: Cell<bool>,
-    retry_needed: Cell<bool>,
-    login_pending: Cell<bool>,
-    login_ready: Cell<bool>,
     notify: Box<dyn Fn(Result<()>)>,
     _lease: Option<std::fs::File>,
     _apartment: Apartment,
 }
 
 impl AccountView {
-    pub fn open(
+    pub fn clear(
         parent: isize,
         slot: AccountProfile,
-        authorization: Option<WebAuthorization>,
         notify: impl Fn(Result<()>) + 'static,
     ) -> Result<Rc<Self>> {
-        Self::start(
-            parent,
-            Some(slot),
-            authorization.map_or(Purpose::Clear, Purpose::Login),
-            notify,
-        )
+        Self::start(parent, Some(slot), Purpose::Clear, notify)
     }
 
     pub fn open_page(
@@ -60,9 +49,10 @@ impl AccountView {
         page: TwitchPage,
         notify: impl Fn(Result<()>) + 'static,
     ) -> Result<Rc<Self>> {
-        Self::open_viewer(parent, Some(slot), page, notify)
+        Self::start(parent, Some(slot), Purpose::Viewer(page), notify)
     }
 
+    #[cfg(test)]
     pub fn open_viewer(
         parent: isize,
         slot: Option<AccountProfile>,
@@ -79,7 +69,7 @@ impl AccountView {
         notify: impl Fn(Result<()>) + 'static,
     ) -> Result<Rc<Self>> {
         let lease = match (&purpose, slot) {
-            (Purpose::Viewer(_) | Purpose::Login(_), Some(AccountProfile::Edge(profile))) => {
+            (Purpose::Viewer(_), Some(AccountProfile::Edge(profile))) => {
                 Some(profile.webview_lease()?)
             }
             _ => None,
@@ -90,9 +80,6 @@ impl AccountView {
             purpose,
             last_navigation: Cell::new(None),
             auto_retried: Cell::new(false),
-            retry_needed: Cell::new(false),
-            login_pending: Cell::new(false),
-            login_ready: Cell::new(false),
             notify: Box::new(notify),
             _lease: lease,
             _apartment: Apartment::new()?,
@@ -154,9 +141,7 @@ impl AccountView {
         slot: Option<AccountProfile>,
     ) -> Result<()> {
         let view = unsafe { ctrl.CoreWebView2()? };
-        if let (Purpose::Viewer(_) | Purpose::Login(_), Some(AccountProfile::Edge(profile))) =
-            (&self.purpose, slot)
-        {
+        if let (Purpose::Viewer(_), Some(AccountProfile::Edge(profile))) = (&self.purpose, slot) {
             let mut pid = 0;
             unsafe {
                 view.BrowserProcessId(&mut pid)?;
@@ -177,23 +162,7 @@ impl AccountView {
         }
         self.controller.replace(Some(ctrl));
         self.resize()?;
-        let settings = unsafe { view.Settings()? };
-        unsafe {
-            settings.SetIsWebMessageEnabled(false)?;
-            settings.SetAreHostObjectsAllowed(false)?;
-            if matches!(self.purpose, Purpose::Login(_)) {
-                settings.SetAreDevToolsEnabled(false)?;
-                settings.SetAreDefaultContextMenusEnabled(false)?;
-                settings.SetIsStatusBarEnabled(false)?;
-                settings.SetIsBuiltInErrorPageEnabled(false)?;
-                if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
-                    settings3.SetAreBrowserAcceleratorKeysEnabled(false)?;
-                }
-            }
-            if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
-                settings4.SetIsPasswordAutosaveEnabled(false)?;
-            }
-        }
+        configure_view(&view)?;
         let mut token = 0;
         let owner = Rc::downgrade(self);
         let navigation = NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -203,7 +172,7 @@ impl AccountView {
                     args.Uri(&mut uri)?;
                 }
                 let uri = CoTaskMemPWSTR::from(uri).to_string();
-                if host.handle_redirect(&uri) || !twitch_page(&uri) {
+                if !twitch_page(&uri) {
                     unsafe {
                         args.SetCancel(true)?;
                     }
@@ -220,7 +189,6 @@ impl AccountView {
                         args.NavigationId(&mut id)?;
                     }
                     host.last_navigation.set(Some(id));
-                    host.retry_needed.set(false);
                 }
             }
             Ok(())
@@ -233,7 +201,7 @@ impl AccountView {
                     let mut address = PWSTR::null();
                     args.Uri(&mut address)?;
                     let uri = CoTaskMemPWSTR::from(address).to_string();
-                    if !host.handle_redirect(&uri) && twitch_page(&uri) {
+                    if twitch_page(&uri) {
                         view.Navigate(&HSTRING::from(uri))?;
                     } else if matches!(host.purpose, Purpose::Viewer(_)) {
                         let mut clicked = BOOL::default();
@@ -260,28 +228,22 @@ impl AccountView {
                     args.IsSuccess(&mut success)?;
                     args.WebErrorStatus(&mut error)?;
                 }
-                if !success.as_bool() && error == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED {
-                    if host.auto_retried.replace(true) {
-                        host.retry_needed.set(true);
-                    } else if let Err(e) = host.retry() {
-                        (host.notify)(Err(e));
-                    }
-                } else if !success.as_bool()
-                    && error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                if success.as_bool() {
+                    (host.notify)(Ok(()));
+                } else if error == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                    && !host.auto_retried.replace(true)
                 {
+                    if let Err(error) = host.retry() {
+                        (host.notify)(Err(error));
+                    }
+                } else if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                     (host.notify)(Err(anyhow::anyhow!(
                         "{}",
                         crate::i18n::format(
                             "Страница Twitch недоступна (код {0})",
-                            &[(error.0).to_string()]
+                            &[error.0.to_string()]
                         )
                     )));
-                } else if success.as_bool() {
-                    if matches!(host.purpose, Purpose::Viewer(_)) {
-                        (host.notify)(Ok(()));
-                    } else {
-                        host.login_ready.set(true);
-                    }
                 }
             }
             Ok(())
@@ -302,19 +264,9 @@ impl AccountView {
         let owner = Rc::downgrade(self);
         let cleared = ClearBrowsingDataCompletedHandler::create(Box::new(move |status| {
             if let Some(host) = owner.upgrade() {
-                let result = (|| -> Result<()> {
-                    status.context(crate::i18n::text(
-                        "Не удалось очистить сеанс Twitch в WebView2",
-                    ))?;
-                    if matches!(host.purpose, Purpose::Login(_)) {
-                        host.login_pending.set(true);
-                        host.start_visible_login()?;
-                    }
-                    Ok(())
-                })();
-                if result.is_err() || matches!(host.purpose, Purpose::Clear) {
-                    (host.notify)(result);
-                }
+                (host.notify)(status.context(crate::i18n::text(
+                    "Не удалось очистить сеанс Twitch в WebView2",
+                )));
             }
             Ok(())
         }));
@@ -334,23 +286,11 @@ impl AccountView {
                 ctrl.SetIsVisible(self.parent_visible())?;
             }
         }
-        self.start_visible_login()
+        Ok(())
     }
 
     fn parent_visible(&self) -> bool {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.parent.0) != 0 }
-    }
-
-    fn start_visible_login(&self) -> Result<()> {
-        if self.login_pending.get() && self.parent_visible() {
-            self.login_pending.set(false);
-            self.retry()?;
-        }
-        Ok(())
-    }
-
-    fn handle_redirect(&self, uri: &str) -> bool {
-        matches!(&self.purpose, Purpose::Login(auth) if auth.handle_redirect(uri))
     }
 
     fn open_viewer_link(&self, uri: &str, clicked: bool) {
@@ -365,21 +305,8 @@ impl AccountView {
         }
     }
 
-    pub fn login_ready(&self) -> bool {
-        self.login_ready.get()
-    }
-
-    pub fn login_surface_created(&self) -> bool {
-        self.controller.borrow().is_some()
-    }
-
-    pub fn retry_needed(&self) -> bool {
-        self.retry_needed.get()
-    }
-
-    pub fn retry(&self) -> Result<()> {
+    fn retry(&self) -> Result<()> {
         let url = match &self.purpose {
-            Purpose::Login(auth) => auth.url.as_str(),
             Purpose::Viewer(page) => page.as_str(),
             Purpose::Clear => {
                 anyhow::bail!("{}", crate::i18n::text("Нет открытой страницы Twitch"))
@@ -392,10 +319,20 @@ impl AccountView {
         unsafe {
             controller.CoreWebView2()?.Navigate(&HSTRING::from(url))?;
         }
-        self.login_ready.set(false);
-        self.retry_needed.set(false);
         Ok(())
     }
+}
+
+fn configure_view(view: &ICoreWebView2) -> Result<()> {
+    let settings = unsafe { view.Settings()? };
+    unsafe {
+        settings.SetIsWebMessageEnabled(false)?;
+        settings.SetAreHostObjectsAllowed(false)?;
+        if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+            settings4.SetIsPasswordAutosaveEnabled(false)?;
+        }
+    }
+    Ok(())
 }
 
 fn twitch_page(uri: &str) -> bool {
@@ -404,10 +341,8 @@ fn twitch_page(uri: &str) -> bool {
             && url.username().is_empty()
             && url.password().is_none()
             && url.port().is_none()
-            && matches!(
-                url.host_str(),
-                Some("www.twitch.tv" | "twitch.tv" | "id.twitch.tv" | "passport.twitch.tv")
-            )
+            && matches!(url.host_str(), Some("www.twitch.tv" | "twitch.tv" | "subs.twitch.tv"))
+            && !matches!(url.path().trim_end_matches('/'), "/login" | "/signup")
     })
 }
 
@@ -428,10 +363,11 @@ mod profile_test;
 mod tests {
     use super::*;
     #[test]
-    fn authorization_only_navigates_to_twitch() {
-        assert!(twitch_page("https://www.twitch.tv/login"));
-        assert!(twitch_page("https://id.twitch.tv/oauth2/authorize"));
+    fn viewer_only_navigates_to_twitch_pages() {
+        assert!(twitch_page("https://www.twitch.tv/drops/inventory"));
         for uri in [
+            "https://www.twitch.tv/login",
+            "https://id.twitch.tv/oauth2/authorize",
             "https://www.twitch.tv.example.org",
             "https://www.twitch.tv@evil.example",
             "http://www.twitch.tv/login",

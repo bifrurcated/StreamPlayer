@@ -7,6 +7,7 @@ mod mini_player;
 mod navigation;
 mod player_settings;
 mod stream_grid;
+mod watch_details;
 use super::icons::{icon_button, Icon};
 use super::*;
 use egui::{Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2};
@@ -583,9 +584,7 @@ impl WatchArrowScroll {
     }
 
     fn stop_at_edge(&mut self, offset: f32, max_offset: f32) {
-        if (self.remaining > 0. && offset >= max_offset)
-            || (self.remaining < 0. && offset <= 0.)
-        {
+        if (self.remaining > 0. && offset >= max_offset) || (self.remaining < 0. && offset <= 0.) {
             self.remaining = 0.;
         }
     }
@@ -817,11 +816,7 @@ impl Desk {
                     .as_deref()
                     .unwrap_or(crate::i18n::text("Войти"));
                 if primary(&mut right, account).clicked() {
-                    if self.state.login.is_some() {
-                        self.open_account();
-                    } else {
-                        self.sign_in_for(self.page);
-                    }
+                    self.open_account();
                 }
                 if icon_button(
                     &mut right,
@@ -930,48 +925,71 @@ impl Desk {
             });
     }
     fn account_page(&mut self, ui: &mut egui::Ui) {
-        if ui.button(crate::i18n::text("‹  Назад")).clicked() {
+        use watch_details::{action_pill, ActionTone};
+        let t = crate::i18n::text;
+        if action_pill(ui, Icon::Back, t("Назад"), ActionTone::Neutral).clicked() {
             self.page = if self.channel_login.is_empty() {
                 Page::Home
             } else {
                 Page::Watch
             };
+            return;
         }
-        ui.add_space(12.);
-        ui.heading(crate::i18n::text("Аккаунт Twitch"));
-        if let Some(login) = &self.state.login {
-            ui.label(format!("@{login}"));
-            if !self.signing_out {
-                let label = if self.web_profile.is_some() {
-                    crate::i18n::text("Войти повторно")
+        ui.add_space(14.);
+        inset(PANEL, 16)
+            .corner_radius(13)
+            .stroke(Stroke::new(1_f32, RIM))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().min(510.));
+                ui.horizontal(|ui| {
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
+                    ui.painter()
+                        .rect_filled(icon, 8., Color32::from_rgb(54, 36, 88));
+                    Icon::User.paint(ui.painter(), icon.shrink(6.), ACCENT);
+                    ui.label(RichText::new(t("Аккаунт Twitch")).size(22.).strong());
+                });
+                let signed_in = self.state.login.is_some();
+                if let Some(login) = &self.state.login {
+                    ui.add_space(6.);
+                    ui.label(RichText::new(format!("@{login}")).color(FAINT));
+                }
+                ui.add_space(12.);
+                let label = if signed_in {
+                    t("Войти повторно")
                 } else {
-                    crate::i18n::text("Войти в Twitch")
+                    t("Войти в Twitch")
                 };
-                if ui.button(label).clicked() {
-                    self.sign_in_for(Page::Account);
+                ui.add_enabled_ui(
+                    !self.signing_out && self.state.auth_cancel.is_none(),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if action_pill(ui, Icon::SignIn, label, ActionTone::Accent).clicked() {
+                                self.sign_in_for(Page::Account);
+                            }
+                            if signed_in
+                                && action_pill(
+                                    ui,
+                                    Icon::SignOut,
+                                    t("Выйти из аккаунта"),
+                                    ActionTone::Danger,
+                                )
+                                .clicked()
+                            {
+                                self.sign_out();
+                            }
+                        });
+                    },
+                );
+                if !self.auth_status.is_empty() && self.browse.after_login.is_none() {
+                    ui.add_space(8.);
+                    secondary(ui, self.auth_status.clone());
                 }
-                if ui.button(crate::i18n::text("Выйти из аккаунта")).clicked() {
-                    self.sign_out();
-                }
-            }
-        } else if primary(ui, crate::i18n::text("Войти в Twitch")).clicked() {
-            self.sign_in_for(Page::Account);
-        }
-        if !self.auth_status.is_empty() && self.browse.after_login.is_none() {
-            ui.label(&self.auth_status);
-        }
+            });
     }
 
-    fn login_dialog(&mut self, ctx: &egui::Context) -> Option<(Rect, bool)> {
+    fn login_dialog(&mut self, ctx: &egui::Context) {
         let loading = self.state.auth_cancel.is_some();
-        let ready = self
-            .auth_view
-            .as_ref()
-            .is_some_and(|view| view.login_ready());
-        let surface_created = self
-            .auth_view
-            .as_ref()
-            .is_some_and(|view| view.login_surface_created());
+        let t = crate::i18n::text;
         let mut dismiss = false;
         let modal = egui::Modal::new(egui::Id::new("twitch-login"))
             .frame(
@@ -981,20 +999,15 @@ impl Desk {
             )
             .backdrop_color(Color32::from_black_alpha(180))
             .show(ctx, |ui| {
-                let width = 460.0_f32.min(ctx.screen_rect().width() - 56.);
-                ui.set_width(width);
+                ui.set_width(460.0_f32.min(ctx.screen_rect().width() - 56.));
                 ui.horizontal(|ui| {
                     ui.image((self.logo.id(), Vec2::splat(30.)));
-                    ui.label(
-                        RichText::new(crate::i18n::text("Вход в Twitch"))
-                            .size(22.)
-                            .strong(),
-                    );
+                    ui.label(RichText::new(t("Вход в Twitch")).size(22.).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         dismiss = icon_button(
                             ui,
                             Icon::Close,
-                            crate::i18n::text("Закрыть окно входа"),
+                            t("Закрыть окно входа"),
                             true,
                             false,
                         )
@@ -1002,78 +1015,31 @@ impl Desk {
                     });
                 });
                 ui.add_space(6.);
-                secondary(
-                    ui,
-                    if loading && surface_created && !ready {
-                        crate::i18n::text("Подключаемся к Twitch…")
-                    } else {
-                        crate::i18n::text("Один аккаунт для плеера, чата и Drops.")
-                    },
-                );
-                ui.add_space(12.);
-                let retry_connection = self.auth_view.clone().filter(|view| view.retry_needed());
-                let area = if loading {
-                    let height = (ctx.screen_rect().height() - 150.).clamp(180., 520.);
-                    let (area, _) =
-                        ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-                    ui.painter().rect_filled(area, 6., BASE);
-                    if let Some(view) = &retry_connection {
-                        ui.allocate_new_ui(
-                            egui::UiBuilder::new().max_rect(area.shrink(18.)),
-                            |ui| {
-                                ui.label(crate::i18n::text("Twitch прервал соединение."));
-                                if primary(ui, crate::i18n::text("Повторить соединение")).clicked()
-                                {
-                                    if let Err(error) = view.retry() {
-                                        self.auth_status = error.to_string();
-                                    }
-                                }
-                            },
-                        );
-                        Some((area, false))
-                    } else if surface_created {
-                        Some((area, true))
-                    } else {
-                        ui.scope_builder(
-                            egui::UiBuilder::new().max_rect(Rect::from_center_size(
-                                area.center(),
-                                egui::vec2(area.width(), 72.),
-                            )),
-                            |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.spinner();
-                                    secondary(ui, crate::i18n::text("Подключаемся к Twitch…"));
-                                });
-                            },
-                        );
-                        Some((area, false))
-                    }
+                if loading {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        secondary(ui, t("Дождитесь завершения входа в Twitch."));
+                    });
                 } else {
                     if !self.auth_status.is_empty() {
                         ui.colored_label(Color32::LIGHT_RED, &self.auth_status);
                     }
-                    if self.client_id.trim().is_empty() {
-                        ui.label(crate::i18n::text("Client ID приложения Twitch"));
+                    if self.services.saved_client_id().is_none() {
+                        ui.label(t("Client ID приложения Twitch"));
                         ui.text_edit_singleline(&mut self.client_id);
                         ui.monospace(crate::services::REDIRECT);
                     }
-                    None
-                };
-                if !loading && primary(ui, crate::i18n::text("Повторить вход")).clicked()
-                {
-                    self.begin_sign_in();
+                    if primary(ui, t("Повторить вход")).clicked() {
+                        self.begin_sign_in();
+                    }
                 }
-                area
             });
-
         if dismiss
             || (modal.is_top_modal
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             self.cancel_sign_in();
-            return None;
         }
-        modal.inner
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui) {
@@ -1671,7 +1637,11 @@ impl Desk {
         inset(PANEL, 16).corner_radius(10).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(crate::i18n::text("Кэш изображений")).size(18.).strong());
+                ui.label(
+                    RichText::new(crate::i18n::text("Кэш изображений"))
+                        .size(18.)
+                        .strong(),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let clear = panel_button(crate::i18n::text("Очистить кэш"), false);
                     if ui.add_enabled(!self.clearing_cache, clear).clicked() {
@@ -1775,12 +1745,13 @@ impl Desk {
     fn watch_player(&mut self, ui: &mut egui::Ui, bounds: Rect) -> (Option<Rect>, Option<Rect>) {
         let status = self.status.clone();
         let show_status = !status.is_empty() && (!self.state.playing || status != "В эфире");
-        let connect_web = self.prefs.engine == Engine::Web
+        let chat_sign_in = !self.channel_login.is_empty()
             && !self.fullscreen
             && !self.prefs.theater
-            && self.state.login.is_some()
+            && self.chat_open
+            && matches!(self.state.source, Source::Live)
             && self.web_profile.is_none();
-        let message = if show_status || connect_web { 28. } else { 0. };
+        let message = if show_status || chat_sign_in { 28. } else { 0. };
         let native = self.prefs.engine == Engine::Hls;
         let player = self.player.as_ref().filter(|_| self.state.media_open);
         let controls_width = if !native
@@ -1866,7 +1837,7 @@ impl Desk {
         control_ui.spacing_mut().item_spacing.y = 2.;
         self.controls(&mut control_ui);
 
-        if show_status || connect_web {
+        if show_status || chat_sign_in {
             let rect =
                 Rect::from_min_size(controls.left_bottom(), egui::vec2(bounds.width(), message));
             ui.painter().rect_filled(rect, 0., PANEL);
@@ -1875,14 +1846,7 @@ impl Desk {
                     .max_rect(rect.shrink2(egui::vec2(12., 0.)))
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            if connect_web
-                && note
-                    .small_button(crate::i18n::text("Войти в Twitch"))
-                    .on_hover_text(crate::i18n::text(
-                        "Использовать подписки, баллы канала и Drops во встроенном Twitch",
-                    ))
-                    .clicked()
-            {
+            if chat_sign_in && note.link(crate::i18n::text("Войти в Twitch")).clicked() {
                 self.sign_in_for(Page::Watch);
             }
             if show_status {
@@ -1908,100 +1872,6 @@ impl Desk {
             if connecting { Some(video) } else { settings },
         )
     }
-    fn watch_channel_info(&mut self, ui: &mut egui::Ui) {
-        let channel = self
-            .state
-            .channel
-            .as_ref()
-            .filter(|ch| ch.login.eq_ignore_ascii_case(&self.channel_login));
-        inset(BASE, 14).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let mut open = false;
-            ui.horizontal(|ui| {
-                let (avatar, response) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        true,
-                        crate::i18n::text("Страница канала"),
-                    )
-                });
-                if !self
-                    .art
-                    .cover(ui, channel.map_or("", |ch| ch.avatar_url.as_str()), avatar)
-                {
-                    ui.painter().circle_filled(
-                        avatar.center(),
-                        22.,
-                        Color32::from_rgb(67, 35, 102),
-                    );
-                    ui.painter().text(
-                        avatar.center(),
-                        egui::Align2::CENTER_CENTER,
-                        self.channel_login
-                            .chars()
-                            .next()
-                            .unwrap_or('T')
-                            .to_ascii_uppercase(),
-                        FontId::proportional(20.),
-                        TEXT,
-                    );
-                }
-                open |= response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(crate::i18n::text("Страница канала"))
-                    .clicked();
-                let name = channel.map_or(self.channel_login.as_str(), |ch| {
-                    channel_display_name(ui.ctx(), &ch.name, &ch.login)
-                });
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        open |= ui
-                            .add(
-                                egui::Button::new(RichText::new(name).size(18.).strong())
-                                    .frame(false),
-                            )
-                            .on_hover_text(crate::i18n::text("Страница канала"))
-                            .clicked();
-                        if let Some(channel) = channel {
-                            broadcaster_badge(ui, channel);
-                        }
-                    });
-                    if let Some(title) = self
-                        .state
-                        .vod
-                        .as_ref()
-                        .map(|v| &v.title)
-                        .or_else(|| channel.map(|ch| &ch.title))
-                        .filter(|title| !title.is_empty())
-                    {
-                        ui.add(egui::Label::new(title).wrap());
-                    }
-                });
-            });
-            if self.prefs.engine == Engine::Hls && matches!(self.state.source, Source::Live) {
-                if let Some(viewers) = self.state.viewers {
-                    ui.label(
-                        RichText::new(crate::i18n::format(
-                            "Зрители Twitch: {0}",
-                            &[viewers.to_string()],
-                        ))
-                        .color(LIVE_RED),
-                    )
-                    .on_hover_text(crate::i18n::text("Обновляется каждые 30 секунд."));
-                }
-            }
-            if open {
-                self.channel_tab = ChannelTab::Home;
-                self.page = Page::Channel;
-            }
-        });
-        let channel = channel.cloned();
-        if channel.is_some() || crate::OFFICIAL_ONLY {
-            inset(BASE, 14).show(ui, |ui| self.channel_about(ui, channel.as_ref()));
-        }
-    }
-
     fn replay_history(&mut self, ui: &mut egui::Ui) {
         if let Some(error) = &self.state.replay.error {
             ui.add(egui::Label::new(RichText::new(error).color(FAINT)).wrap());
@@ -2065,7 +1935,15 @@ impl Desk {
                     .filter(|_| !self.hls_chat_recovery.waiting())
                 {
                     ui.add(egui::Label::new(error).wrap());
-                    if icon_button(ui, Icon::Reload, crate::i18n::text("Перезагрузить чат"), true, false).clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Reload,
+                        crate::i18n::text("Перезагрузить чат"),
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
                         self.hls_chat_recovery = ChatRecovery::default();
                     }
                 } else {
@@ -2088,7 +1966,15 @@ impl Desk {
         let (_, width) = chat_layout::show(ctx, self.prefs.chat_width, 0., |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::i18n::text("Чат записи")).strong());
-                if icon_button(ui, Icon::Reload, crate::i18n::text("Перезагрузить чат"), true, false).clicked() {
+                if icon_button(
+                    ui,
+                    Icon::Reload,
+                    crate::i18n::text("Перезагрузить чат"),
+                    true,
+                    false,
+                )
+                .clicked()
+                {
                     self.state.replay.reset(self.state.replay.position_ms);
                 }
             });
@@ -2244,17 +2130,13 @@ impl eframe::App for Desk {
             account = None;
             grid_surfaces = [None; 4];
         }
-        let mut account_visible = account.is_some();
-        let account_view = if login_open {
+        if login_open {
             video = None;
             hls_chat_area = None;
-            let surface = self.login_dialog(ctx);
-            account = surface.map(|(rect, _)| rect);
-            account_visible = surface.is_some_and(|(_, visible)| visible);
-            self.auth_view.as_ref()
-        } else {
-            self.drops.view.as_ref()
-        };
+            account = None;
+            self.login_dialog(ctx);
+        }
+        let account_visible = account.is_some();
         let popup = (!login_open).then_some(self.browse.popup_rect).flatten();
         let native_overlays = [popup, mini.as_ref().map(|mini| mini.bounds)];
         let scale = ctx.pixels_per_point();
@@ -2262,7 +2144,7 @@ impl eframe::App for Desk {
             .auth_window
             .place_surface(account, ctx.pixels_per_point(), account_visible)
         {
-            if let Some(view) = account_view {
+            if let Some(view) = self.drops.view.as_ref() {
                 let sized = view.resize();
                 self.report(sized);
             } else if let Some((_, clip)) = &self.clip_view {
@@ -2272,14 +2154,15 @@ impl eframe::App for Desk {
         }
         self.auth_window.clip_surface(None, native_overlays, scale);
         let chat_ready = hls_chat_area.is_some() && self.restore_hls_chat();
-        if hls_chat_area.is_none() && !(self.page == Page::Watch
-            && self.uses_chat_window()
-            && matches!(self.state.source, Source::Live)
-            || self.page == Page::Channel && self.channel_tab == ChannelTab::Chat
-            || self.prefs.engine == Engine::Hls
-                && mini.is_some()
-                && self.chat_open
-                && matches!(self.state.source, Source::Live))
+        if hls_chat_area.is_none()
+            && !(self.page == Page::Watch
+                && self.uses_chat_window()
+                && matches!(self.state.source, Source::Live)
+                || self.page == Page::Channel && self.channel_tab == ChannelTab::Chat
+                || self.prefs.engine == Engine::Hls
+                    && mini.is_some()
+                    && self.chat_open
+                    && matches!(self.state.source, Source::Live))
         {
             self.hls_chat.take();
             self.hls_chat_recovery = ChatRecovery::default();

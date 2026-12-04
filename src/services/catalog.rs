@@ -1,4 +1,4 @@
-use super::{ApiFailure, Services};
+use super::{discovery::CategoryCard, ApiFailure, Services};
 use anyhow::{bail, Context, Result};
 use reqwest::Method;
 use serde::Deserialize;
@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 const PUBLIC_CHANNEL: &str = r#"query ChannelByLogin($login:String!) {
   user(login:$login) {
-    id login displayName description profileImageURL(width:300) broadcastSettings {title}
-    stream {id title viewersCount createdAt}
+    id login displayName description profileImageURL(width:300) broadcastSettings {title game {id displayName}}
+    stream {id title viewersCount createdAt game {id displayName} freeformTags {name}}
   }
 }"#;
 const PUBLIC_ARCHIVE: &str = r#"query CurrentArchive($id:ID!) {
@@ -36,6 +36,9 @@ pub struct Channel {
     pub role: BroadcasterRole,
     pub avatar_url: String,
     pub title: String,
+    pub category: Option<CategoryCard>,
+    pub language: String,
+    pub tags: Vec<String>,
     pub viewers: Option<u64>,
     pub stream_id: Option<String>,
     pub started_at: Option<String>,
@@ -114,6 +117,14 @@ struct User {
 struct Stream {
     id: String,
     title: String,
+    #[serde(default)]
+    game_id: String,
+    #[serde(default)]
+    game_name: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    tags: Vec<String>,
     viewer_count: Option<u64>,
     started_at: Option<String>,
 }
@@ -343,6 +354,14 @@ impl Services {
             },
             avatar_url: user.profile_image_url,
             title: stream.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+            category: stream
+                .as_ref()
+                .and_then(|s| category(&s.game_id, &s.game_name)),
+            language: stream
+                .as_ref()
+                .map(|s| s.language.clone())
+                .unwrap_or_default(),
+            tags: stream.as_ref().map(|s| s.tags.clone()).unwrap_or_default(),
             viewers: stream.as_ref().and_then(|s| s.viewer_count),
             started_at: stream.as_ref().and_then(|s| s.started_at.clone()),
             created_at: user.created_at.as_deref().and_then(|value| {
@@ -351,6 +370,25 @@ impl Services {
             }),
             stream_id: stream.map(|s| s.id),
         })
+    }
+
+    pub(crate) fn follows_channel(&self, broadcaster: &str) -> Result<bool> {
+        let session = self.credentials()?;
+        let value = self.helix(
+            Method::GET,
+            "channels/followed",
+            &[
+                ("user_id", &session.user_id),
+                ("broadcaster_id", broadcaster),
+            ],
+            None,
+        )?;
+        let follows = value["data"]
+            .as_array()
+            .context(crate::i18n::text("Канал не найден"))?;
+        Ok(follows
+            .iter()
+            .any(|entry| entry["broadcaster_id"].as_str() == Some(broadcaster)))
     }
 
     fn public_broadcaster_role(&self, login: &str) -> BroadcasterRole {
@@ -438,6 +476,14 @@ impl Services {
     }
 }
 
+fn category(id: &str, name: &str) -> Option<CategoryCard> {
+    (!id.trim().is_empty() && !name.trim().is_empty()).then(|| CategoryCard {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        image: String::new(),
+    })
+}
+
 fn public_channel(user: &Value) -> Result<Channel> {
     let id = user["id"]
         .as_str()
@@ -447,6 +493,10 @@ fn public_channel(user: &Value) -> Result<Channel> {
         .context(crate::i18n::text("Twitch не передал имя канала"))?;
     let stream = &user["stream"];
     let stream_id = stream["id"].as_str().map(str::to_owned);
+    let game = stream
+        .get("game")
+        .filter(|game| game.is_object())
+        .unwrap_or(&user["broadcastSettings"]["game"]);
     Ok(Channel {
         id: id.to_owned(),
         login: login.to_owned(),
@@ -463,6 +513,17 @@ fn public_channel(user: &Value) -> Result<Channel> {
             .unwrap_or_default()
             .to_owned(),
         stream_id,
+        category: category(
+            game["id"].as_str().unwrap_or_default(),
+            game["displayName"].as_str().unwrap_or_default(),
+        ),
+        language: String::new(),
+        tags: stream["freeformTags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tag| tag["name"].as_str().map(str::to_owned))
+            .collect(),
         viewers: stream["viewersCount"].as_u64(),
         started_at: stream["createdAt"].as_str().map(str::to_owned),
         created_at: None,

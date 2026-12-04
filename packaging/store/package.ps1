@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $Publisher,
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $PublisherDisplayName,
     [Parameter(Mandatory)][version] $StoreVersion,
-    [ValidateNotNullOrEmpty()][string] $DisplayName = 'Stream Player',
+    [ValidateNotNullOrEmpty()][string] $DisplayName = 'TW Stream Player',
     [string] $MakeAppxPath,
     [ValidateSet('x86_64-pc-windows-msvc','x86_64-pc-windows-gnu','x86_64-pc-windows-gnullvm')]
     [string] $Target = 'x86_64-pc-windows-msvc',

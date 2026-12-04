@@ -439,12 +439,9 @@ impl Desk {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(crate::i18n::format(
-                    "Информация: {0}",
-                    &[name.to_owned()],
-                ))
-                .size(19.)
-                .strong(),
+                RichText::new(crate::i18n::format("Информация: {0}", &[name.to_owned()]))
+                    .size(19.)
+                    .strong(),
             );
             if let Some(channel) = channel {
                 broadcaster_badge(ui, channel);
@@ -463,12 +460,59 @@ impl Desk {
         };
         let mut bio = Vec::new();
         text_parts(&mut bio, description.trim());
-        channel_summary(
-            ui,
-            self.channel_media.followers,
-            &bio,
-            &self.channel_media.social_links,
-        );
+        let goals = self
+            .channel_media
+            .panels
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map_or(&[][..], |panels| panels.goals.as_slice());
+        let summary = |ui: &mut egui::Ui| {
+            channel_summary(
+                ui,
+                self.channel_media.followers,
+                &bio,
+                &self.channel_media.social_links,
+            );
+        };
+        let goal_cards = |ui: &mut egui::Ui| {
+            if goals.is_empty() {
+                return;
+            }
+            ui.label(
+                RichText::new(crate::i18n::format("Цели {0}", &[name.to_owned()]))
+                    .size(16.)
+                    .strong(),
+            );
+            inset(RAIL, 12).corner_radius(10).show(ui, |ui| {
+                for goal in goals {
+                    ui.add(egui::Label::new(RichText::new(goal).strong()).wrap());
+                }
+                if let Ok(page) = TwitchPage::channel(&self.channel_login) {
+                    ui.hyperlink_to(
+                        crate::i18n::text("Канал на Twitch ↗"),
+                        format!("{}/about", page.as_str()),
+                    );
+                }
+            });
+        };
+        let width = ui.available_width();
+        if !goals.is_empty() && width >= 790. {
+            ui.horizontal_top(|ui| {
+                let bio_width = width * 0.68;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(bio_width, 0.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(bio_width);
+                        summary(ui);
+                    },
+                );
+                ui.vertical(goal_cards);
+            });
+        } else {
+            summary(ui);
+            goal_cards(ui);
+        }
         match &self.channel_media.panels {
             Some(Ok(panels)) => {
                 if !panels.cards.is_empty() {

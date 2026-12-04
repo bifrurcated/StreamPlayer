@@ -37,6 +37,16 @@ pub(super) enum Icon {
     Affiliate,
     Extension,
     Calendar,
+    Heart,
+    Gift,
+    Star,
+    Share,
+    Bell,
+    Bits,
+    More,
+    Back,
+    SignIn,
+    SignOut,
 }
 
 impl Icon {
@@ -74,10 +84,12 @@ impl Icon {
         match self {
             Icon::Check => line(&[(4., 12.), (9., 17.), (20., 6.)]),
             Icon::Reload => {
-                let points = (0..=24).map(|i| {
-                    let angle = 0.6 + i as f32 / 24. * 5.3;
-                    point(12. + angle.cos() * 8., 12. + angle.sin() * 8.)
-                }).collect();
+                let points = (0..=24)
+                    .map(|i| {
+                        let angle = 0.6 + i as f32 / 24. * 5.3;
+                        point(12. + angle.cos() * 8., 12. + angle.sin() * 8.)
+                    })
+                    .collect();
                 painter.add(Shape::line(points, stroke));
                 line(&[(20., 3.), (20., 9.), (14., 9.)]);
             }
@@ -149,8 +161,125 @@ impl Icon {
             }
             Icon::Language => {
                 painter.circle_stroke(point(12., 12.), rect.width() * 0.39, stroke);
-                painter.add(Shape::ellipse_stroke(point(12., 12.), Vec2::new(rect.width() * 0.18, rect.height() * 0.39), stroke));
+                painter.add(Shape::ellipse_stroke(
+                    point(12., 12.),
+                    Vec2::new(rect.width() * 0.18, rect.height() * 0.39),
+                    stroke,
+                ));
                 line(&[(3., 12.), (21., 12.)]);
+            }
+            Icon::Heart => {
+                line(&[
+                    (12., 21.),
+                    (4., 13.),
+                    (2.5, 10.),
+                    (3., 6.),
+                    (6., 4.),
+                    (9., 4.),
+                    (12., 7.),
+                    (15., 4.),
+                    (18., 4.),
+                    (21., 6.),
+                    (21.5, 10.),
+                    (20., 13.),
+                    (12., 21.),
+                ]);
+            }
+            Icon::Gift => {
+                line(&[
+                    (4., 11.),
+                    (4., 21.),
+                    (20., 21.),
+                    (20., 11.),
+                    (4., 11.),
+                    (3., 7.),
+                    (21., 7.),
+                    (20., 11.),
+                ]);
+                line(&[(12., 7.), (12., 21.)]);
+                line(&[
+                    (12., 7.),
+                    (7., 7.),
+                    (5., 5.),
+                    (6., 2.),
+                    (9., 2.),
+                    (12., 7.),
+                    (15., 2.),
+                    (18., 2.),
+                    (19., 5.),
+                    (17., 7.),
+                    (12., 7.),
+                ]);
+            }
+            Icon::Star => {
+                line(&[
+                    (12., 2.),
+                    (15., 8.6),
+                    (22., 9.5),
+                    (17., 14.4),
+                    (18.4, 21.5),
+                    (12., 18.),
+                    (5.6, 21.5),
+                    (7., 14.4),
+                    (2., 9.5),
+                    (9., 8.6),
+                    (12., 2.),
+                ]);
+            }
+            Icon::Bell => {
+                line(&[
+                    (3., 18.),
+                    (6., 15.),
+                    (6., 10.),
+                    (7., 6.),
+                    (10., 4.),
+                    (14., 4.),
+                    (17., 6.),
+                    (18., 10.),
+                    (18., 15.),
+                    (21., 18.),
+                    (3., 18.),
+                ]);
+                line(&[(10., 21.), (12., 22.), (14., 21.)]);
+                line(&[(12., 2.), (12., 4.)]);
+            }
+            Icon::Bits => {
+                line(&[(12., 2.), (21., 15.), (12., 22.), (3., 15.), (12., 2.)]);
+                line(&[(3., 15.), (12., 12.), (21., 15.)]);
+                line(&[(12., 12.), (12., 22.)]);
+            }
+            Icon::More => {
+                for y in [5., 12., 19.] {
+                    painter.circle_filled(point(12., y), rect.width() / 11., color);
+                }
+            }
+            Icon::Share => {
+                line(&[
+                    (7., 9.),
+                    (4., 9.),
+                    (4., 22.),
+                    (20., 22.),
+                    (20., 9.),
+                    (17., 9.),
+                ]);
+                line(&[(12., 15.), (12., 2.)]);
+                line(&[(8., 6.), (12., 2.), (16., 6.)]);
+            }
+            Icon::Back => {
+                line(&[(11., 5.), (4., 12.), (11., 19.)]);
+                line(&[(4., 12.), (20., 12.)]);
+            }
+            Icon::SignIn | Icon::SignOut => {
+                let x = |x| {
+                    if matches!(self, Icon::SignOut) {
+                        24. - x
+                    } else {
+                        x
+                    }
+                };
+                line(&[(x(11.), 3.), (x(21.), 3.), (x(21.), 21.), (x(11.), 21.)]);
+                line(&[(x(2.), 12.), (x(15.), 12.)]);
+                line(&[(x(11.), 8.), (x(15.), 12.), (x(11.), 16.)]);
             }
             Icon::Search => {
                 circle(10., 10., 6.);

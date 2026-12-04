@@ -1,6 +1,7 @@
 //! The player and its callbacks live on the Win32 window's STA thread.
 mod account;
 mod controller;
+pub(crate) use controller::{check_profile, create_environment};
 pub(crate) use account::AccountView;
 
 use crate::services::AccountProfile;
@@ -175,9 +176,9 @@ struct Host {
     bounds: Cell<Option<RECT>>,
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 impl Apartment {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }
             .context(crate::i18n::text("WebView2 требует STA-поток окна Windows"))?;
         Ok(Self)

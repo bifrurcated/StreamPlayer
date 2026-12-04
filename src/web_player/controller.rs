@@ -56,7 +56,7 @@ mod login_tests {
     use super::twitch_login_link;
 
     #[test]
-    fn only_twitch_sign_in_pages_open_the_shared_account_view() {
+    fn only_twitch_sign_in_links_trigger_the_account_action() {
         assert!(twitch_login_link(
             "https://www.twitch.tv/login?redirect=%2Fgrimmi"
         ));
@@ -83,7 +83,7 @@ fn profile_folder(slot: Option<AccountProfile>) -> Result<PathBuf> {
         .context(crate::i18n::text("Не найден профиль Windows"))?.join(directory))
 }
 
-pub(super) fn check_profile(
+pub(crate) fn check_profile(
     env: &ICoreWebView2Environment,
     slot: Option<AccountProfile>,
 ) -> Result<()> {
@@ -98,7 +98,7 @@ pub(super) fn check_profile(
     Ok(())
 }
 
-pub(super) fn create_environment(
+pub(crate) fn create_environment(
     slot: Option<AccountProfile>,
     callback: &ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
 ) -> Result<()> {

@@ -70,3 +70,5 @@ cargo test --release --locked
 ## Настройка OAuth
 
 Для собственной регистрации приложения в Twitch выберите тип **Public** и укажите адрес возврата `http://localhost:17563/oauth/callback`. Публичный Client ID задаётся при сборке через `TWITCH_CLIENT_ID` или в файле `twitch-client-id.txt` рядом с EXE. [Консоль Twitch](https://dev.twitch.tv/console/apps)
+
+Stream Player открывает страницу Twitch в окне WebView2 с отдельным профилем. Приложение перехватывает переход на зарегистрированный адрес возврата внутри окна, проверяет параметр `state` и обменивает код на токены с PKCE. Локальный HTTP-сервер для входа не требуется. После подтверждения аккаунта тот же профиль используется плеером, чатом и страницами Twitch. [Документация Twitch](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#pkce-enhanced-authorization-code-grant-flow)
