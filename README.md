@@ -10,4 +10,10 @@ Stream Player is a portable desktop app for watching Twitch streams on Windows 1
 
 Extract the entire portable ZIP into one folder and run `stream-player.exe`. The web player and chat use WebView2, which ships with Windows 11 and is already installed on most Windows 10 PCs. [Install WebView2 if needed](https://developer.microsoft.com/microsoft-edge/webview2/).
 
+## Screenshots
+
+![Stream Player home with recommended live channels](docs/screenshots/home.jpg)
+
+![Stream Player showing a live Twitch stream alongside chat](docs/screenshots/player.jpg)
+
 [User guide (Russian)](docs/user-guide.md) · [Build from source (Russian)](docs/build.md) · [Privacy (Russian)](docs/privacy.md) · [MIT license](LICENSE)

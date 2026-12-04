@@ -10,4 +10,10 @@ Stream Player — портативное приложение для просм�
 
 Распакуйте ZIP в одну папку и запустите `stream-player.exe`. Веб-плеер и чат используют WebView2 Runtime. Компонент входит в Windows 11 и установлен на большинстве компьютеров с Windows 10. [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 
+## Скриншоты
+
+![Главная страница Stream Player с рекомендациями прямых эфиров](screenshots/home.jpg)
+
+![Прямой эфир Twitch и чат в окне Stream Player](screenshots/player.jpg)
+
 [Руководство пользователя](user-guide.md) · [Сборка](build.md) · [Конфиденциальность](privacy.md) · [Лицензия MIT](../LICENSE)
