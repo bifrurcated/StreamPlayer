@@ -12,8 +12,10 @@ Extract the entire portable ZIP into one folder and run `stream-player.exe`. The
 
 ## Screenshots
 
-![Stream Player home with recommended live channels](docs/screenshots/home.jpg)
+Select a screenshot to open it at full resolution.
 
-![Stream Player showing a live Twitch stream alongside chat](docs/screenshots/player.jpg)
+[![Stream Player category browser](docs/screenshots/browse.png)](https://raw.githubusercontent.com/bifrurcated/StreamPlayer/master/docs/screenshots/browse.png)
+
+[![Stream Player showing a live Twitch stream alongside chat](docs/screenshots/player.png)](https://raw.githubusercontent.com/bifrurcated/StreamPlayer/master/docs/screenshots/player.png)
 
 [User guide (Russian)](docs/user-guide.md) · [Build from source (Russian)](docs/build.md) · [Privacy (Russian)](docs/privacy.md) · [MIT license](LICENSE)

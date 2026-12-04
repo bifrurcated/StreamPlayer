@@ -12,8 +12,10 @@ Stream Player — портативное приложение для просм�
 
 ## Скриншоты
 
-![Главная страница Stream Player с рекомендациями прямых эфиров](screenshots/home.jpg)
+Нажмите на скриншот, чтобы открыть его в полном размере.
 
-![Прямой эфир Twitch и чат в окне Stream Player](screenshots/player.jpg)
+[![Каталог категорий Stream Player](screenshots/browse.png)](https://raw.githubusercontent.com/bifrurcated/StreamPlayer/master/docs/screenshots/browse.png)
+
+[![Прямой эфир Twitch и чат в окне Stream Player](screenshots/player.png)](https://raw.githubusercontent.com/bifrurcated/StreamPlayer/master/docs/screenshots/player.png)
 
 [Руководство пользователя](user-guide.md) · [Сборка](build.md) · [Конфиденциальность](privacy.md) · [Лицензия MIT](../LICENSE)
