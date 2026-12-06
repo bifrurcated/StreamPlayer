@@ -431,6 +431,13 @@ impl Desk {
             Source::Live => player.open_channel(&self.channel_login)?,
             Source::Video(id) => player.open_video(id, start)?,
         }
+        let saved = match self.prefs.engine {
+            Engine::Web => &self.prefs.web_quality,
+            Engine::Hls => &self.prefs.hls_quality,
+        };
+        if let Some(quality) = saved {
+            player.restore_quality(quality)?;
+        }
         self.state.media_open = true;
         self.state.web_emotes_dirty = true;
         crate::diagnostics::log(

@@ -31,6 +31,13 @@ impl Engine {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedQuality {
+    pub group: String,
+    pub height: u32,
+    pub name: String,
+}
+
 pub(crate) const DEFAULT_CHAT_WIDTH: f32 = 320.;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +122,8 @@ pub struct Preferences {
     pub community_emote_use: BTreeMap<String, u32>,
     pub theater: bool,
     pub hls: HlsSettings,
+    pub hls_quality: Option<SavedQuality>,
+    pub web_quality: Option<SavedQuality>,
 }
 
 impl Default for Preferences {
@@ -133,6 +142,8 @@ impl Default for Preferences {
             community_emote_use: BTreeMap::new(),
             theater: false,
             hls: HlsSettings::default(),
+            hls_quality: None,
+            web_quality: None,
         }
     }
 }
@@ -222,6 +233,36 @@ mod tests {
         }
     }
     #[test]
+    fn selected_quality_survives_restart_and_auto_clears_only_one_engine() {
+        let path =
+            std::env::temp_dir().join(format!("desk-quality-{}.json", rand::random::<u64>()));
+        fs::write(&path, r#"{"volume":42}"#).unwrap();
+        let mut prefs = Preferences::load_at(&path);
+        assert!(prefs.hls_quality.is_none() && prefs.web_quality.is_none());
+        prefs.hls_quality = Some(SavedQuality {
+            group: "proxy-1440p".into(),
+            height: 0,
+            name: String::new(),
+        });
+        prefs.web_quality = Some(SavedQuality {
+            group: "720p60".into(),
+            height: 0,
+            name: "720p60".into(),
+        });
+        prefs.save_at(&path).unwrap();
+        let mut loaded = Preferences::load_at(&path);
+        assert_eq!(loaded.hls_quality, prefs.hls_quality);
+        assert_eq!(loaded.web_quality, prefs.web_quality);
+        loaded.hls_quality = None;
+        loaded.save_at(&path).unwrap();
+        let loaded = Preferences::load_at(&path);
+        assert!(loaded.hls_quality.is_none());
+        assert_eq!(loaded.web_quality, prefs.web_quality);
+        assert_eq!(loaded.volume, 42.);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn previous_volume_is_loaded_for_the_next_session() {
         let path = std::env::temp_dir().join(format!("desk-volume-{}.json", rand::random::<u64>()));
         fs::write(&path, r#"{"engine":"web","theater":true}"#).unwrap();
@@ -247,6 +288,8 @@ mod tests {
         Preferences::default().save_at(&p).unwrap();
         Preferences {
             check_updates: false,
+            hls_quality: None,
+            web_quality: None,
             language: Some("es-MX".into()),
             telegram_proxy: "socks5://127.0.0.1:1080".into(),
             navigation_expanded: Some(true),

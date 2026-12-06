@@ -2,7 +2,7 @@ mod proxy;
 use crate::telegram::web_proxy::{Status as ProxyStatus, WebProxy};
 use crate::{
     player::{IdlePlayer, Player, PlayerEvent as MpvEvent, RtxStatus},
-    preferences::HlsSettings,
+    preferences::{HlsSettings, SavedQuality},
     stream::{
         self, same_rendition, Feed, HlsClient, LiveDelivery, LiveSession, LocalClip, Variant,
     },
@@ -26,6 +26,9 @@ pub trait Playback {
     fn set_muted(&self, muted: bool) -> Result<()>;
     fn set_volume(&self, volume: f64) -> Result<()>;
     fn set_quality(&self, group: &str) -> Result<()>;
+    fn restore_quality(&self, quality: &SavedQuality) -> Result<()> {
+        self.set_quality(&quality.group)
+    }
     fn initializing(&self) -> bool {
         false
     }
@@ -123,6 +126,7 @@ struct NativeState {
     replay_start: Option<i64>,
     audio_only: bool,
     video_quality: Option<String>,
+    pending_quality: Option<SavedQuality>,
     channel: Option<String>,
     variants: Vec<Variant>,
     resolving: Option<mpsc::Receiver<Manifest>>,
@@ -268,35 +272,91 @@ impl NativeState {
             self.options.codec.as_deref(),
         )
     }
-    fn apply_manifest(&mut self, found: Vec<Variant>) -> Result<()> {
+    fn request_proxy(&mut self, quality: ProxyQuality, ctx: &egui::Context) -> Result<()> {
+        let choice = self.proxies[quality as usize]
+            .choice(quality, &self.variants)
+            .context(crate::i18n::text("Качество недоступно"))?;
+        if !choice.selected {
+            if let Some(live) = &self.live {
+                live.cancel_upgrade();
+            }
+            let channel = self
+                .channel
+                .as_deref()
+                .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
+            self.proxies[quality as usize].start(
+                quality,
+                self.options.proxy.as_deref(),
+                0,
+                ctx,
+                &self.live_client,
+                channel,
+                self.options.codec.as_deref(),
+            )?;
+        }
+        // Keep the active stream and its tunnel alive while the new track is probed.
+        let other = &mut self.proxies[quality.other() as usize];
+        if !matches!(other, ProxyState::Playing { .. }) {
+            *other = ProxyState::Idle;
+        }
+        Ok(())
+    }
+
+    fn apply_manifest(
+        &mut self,
+        found: Vec<Variant>,
+        complete: bool,
+        ctx: &egui::Context,
+    ) -> Result<()> {
         anyhow::ensure!(
             !found.is_empty(),
             "{}",
             crate::i18n::text("У Twitch нет доступных вариантов качества")
         );
+        if self.replay_start.is_some() {
+            return Ok(());
+        }
+        let saved = self.pending_quality.as_ref().filter(|_| !self.audio_only);
+        let restored =
+            saved.and_then(|q| saved_rendition(q, &found, self.options.codec.as_deref()));
+        let proxy = saved
+            .and_then(|q| ProxyQuality::from_group(&q.group))
+            .filter(|_| {
+                complete
+                    && restored.is_none()
+                    && self.channel.is_some()
+                    && found.iter().any(|v| !v.audio_only)
+            });
+        let was_auto = self.automatic_quality;
+        if saved.is_some() {
+            self.automatic_quality = restored.is_none();
+        }
         let old = self.variants.iter().find(|v| v.key() == self.state.quality);
         let previous_video = self
             .video_quality
             .as_ref()
             .and_then(|key| self.variants.iter().find(|v| v.key() == key));
-        let index = self.preferred_index(&found, previous_video.or(old));
+        let index =
+            restored.unwrap_or_else(|| self.preferred_index(&found, previous_video.or(old)));
         let next = &found[index];
-        let keep_playing = self.replay_start.is_some()
-            || ProxyQuality::from_group(&self.state.quality).is_some()
-            || old.is_some_and(|v| same_rendition(v, next));
-        if keep_playing && self.replay_start.is_some() {
-            // Apply automatic upgrades after the viewer returns to the live edge.
-            return Ok(());
-        }
+        let keep_playing = ProxyQuality::from_group(&self.state.quality).is_some()
+            || (was_auto == self.automatic_quality && old.is_some_and(|v| same_rendition(v, next)));
         // A refreshed manifest has new signed URLs even when the stream is unchanged.
         let previous = std::mem::replace(&mut self.variants, found);
         if !keep_playing {
             if let Err(error) = self.load(index, self.start) {
                 self.variants = previous;
+                self.automatic_quality = was_auto;
                 return Err(error);
             }
         }
         self.update_qualities();
+        if complete && (restored.is_some() || proxy.is_some()) {
+            self.pending_quality = None;
+        }
+        if let Some(quality) = proxy {
+            self.request_proxy(quality, ctx)?;
+        }
         Ok(())
     }
 
@@ -308,6 +368,7 @@ impl NativeState {
                 name: v.label(),
                 group: v.key().to_owned(),
                 codec: v.codec.to_owned(),
+                height: v.height,
                 audio_only: v.audio_only,
             })
             .collect();
@@ -407,7 +468,7 @@ impl NativeState {
             let result = match rx.try_recv() {
                 Ok(Manifest::Preview(found)) => {
                     if self.live.is_none() {
-                        self.apply_manifest(found)?;
+                        self.apply_manifest(found, false, ctx)?;
                     }
                     None
                 }
@@ -422,7 +483,7 @@ impl NativeState {
                 self.resolving = None;
                 self.next_refresh = Instant::now() + Duration::from_secs(60);
                 let notify = std::mem::take(&mut self.notify_refresh);
-                match result.and_then(|found| self.apply_manifest(found)) {
+                match result.and_then(|found| self.apply_manifest(found, true, ctx)) {
                     Err(error) if self.live.is_none() => return Err(error),
                     Err(error) if notify => out.push(PlayerEvent::Notice(crate::i18n::format(
                         "Не удалось обновить список качеств: {0}",
@@ -530,6 +591,7 @@ impl HlsPlayer {
                 replay_start: None,
                 audio_only: false,
                 video_quality: None,
+                pending_quality: None,
                 channel: None,
                 variants: vec![],
                 resolving: None,
@@ -554,6 +616,7 @@ impl HlsPlayer {
         s.live.take();
         s.replay_start = None;
         s.video_quality = None;
+        s.pending_quality = None;
         if let Some(player) = &mut s.player {
             player.stop()?;
         } else if s.initializing.is_none() {
@@ -640,7 +703,9 @@ impl Playback for HlsPlayer {
         let current = s.variants.iter().position(|v| v.key() == s.state.quality);
         let next = if s.audio_only {
             current
-        } else if options.codec != old.codec && ProxyQuality::from_group(&s.state.quality).is_none()
+        } else if options.codec != old.codec
+            && ProxyQuality::from_group(&s.state.quality).is_none()
+            && !current.is_some_and(|i| options.codec.as_deref() == Some(s.variants[i].codec))
         {
             let height = current
                 .filter(|_| !s.automatic_quality || s.channel.is_some())
@@ -743,6 +808,10 @@ impl Playback for HlsPlayer {
         s.changed = true;
         Ok(())
     }
+    fn restore_quality(&self, quality: &SavedQuality) -> Result<()> {
+        self.native.borrow_mut().pending_quality = Some(quality.clone());
+        Ok(())
+    }
     fn set_quality(&self, group: &str) -> Result<()> {
         let mut s = self.native.borrow_mut();
         anyhow::ensure!(
@@ -751,33 +820,8 @@ impl Playback for HlsPlayer {
             crate::i18n::text("Сначала выключите режим «Только аудио»")
         );
         if let Some(quality) = ProxyQuality::from_group(group) {
-            let choice = s.proxies[quality as usize]
-                .choice(quality, &s.variants)
-                .context(crate::i18n::text("Качество недоступно"))?;
-            if !choice.selected {
-                if let Some(live) = &s.live {
-                    live.cancel_upgrade();
-                }
-                let state = &mut *s;
-                let channel = state
-                    .channel
-                    .as_deref()
-                    .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
-                state.proxies[quality as usize].start(
-                    quality,
-                    state.options.proxy.as_deref(),
-                    0,
-                    &self.ctx,
-                    &state.live_client,
-                    channel,
-                    state.options.codec.as_deref(),
-                )?;
-            }
-            // Keep the active stream and its tunnel alive while the new track is probed.
-            let other = &mut s.proxies[quality.other() as usize];
-            if !matches!(other, ProxyState::Playing { .. }) {
-                *other = ProxyState::Idle;
-            }
+            s.request_proxy(quality, &self.ctx)?;
+            s.pending_quality = None;
             self.ctx.request_repaint();
             return Ok(());
         }
@@ -815,6 +859,7 @@ impl Playback for HlsPlayer {
             }
         }
         s.proxies = Default::default();
+        s.pending_quality = None;
         s.upgrade_after = Instant::now() + UPGRADE_INTERVAL;
         Ok(())
     }
@@ -842,6 +887,12 @@ impl Playback for HlsPlayer {
             player.set_audio_only(enabled)?;
         }
         s.audio_only = enabled;
+        if !enabled && s.pending_quality.is_some() && !s.variants.is_empty() {
+            let found = s.variants.clone();
+            let complete = s.resolving.is_none();
+            s.video_quality = None;
+            return s.apply_manifest(found, complete, &self.ctx);
+        }
         let wanted = previous_video
             .as_ref()
             .and_then(|key| s.variants.iter().find(|v| v.key() == key));
@@ -998,6 +1049,32 @@ fn live_delivery(variant: &Variant, low_latency: bool, automatic: bool) -> LiveD
     } else {
         LiveDelivery::Stable
     }
+}
+
+fn saved_rendition(
+    saved: &SavedQuality,
+    variants: &[Variant],
+    codec: Option<&str>,
+) -> Option<usize> {
+    // Source is a role, even when a different channel uses a different resolution.
+    if saved.group == "chunked" {
+        return variants.iter().position(|v| !v.audio_only && v.is_source);
+    }
+    let height = ProxyQuality::from_group(&saved.group).map_or(saved.height, |q| q.height());
+    variants
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            !v.audio_only && (v.key() == saved.group || (height > 0 && v.height == height))
+        })
+        .min_by_key(|(_, v)| {
+            (
+                codec.is_some_and(|c| c != v.codec),
+                v.key() != saved.group,
+                v.name != saved.name,
+            )
+        })
+        .map(|(i, _)| i)
 }
 
 fn choose_codec(
@@ -1181,6 +1258,68 @@ mod tests {
         assert_eq!(dvr.nearest(3_000), Some(1_999));
         assert_eq!(dvr.nearest(4_000), Some(5_000));
         assert_eq!(dvr.nearest(8_000), Some(5_999));
+    }
+
+    #[test]
+    fn restores_saved_tracks_across_channels_and_prefers_direct_hd_over_proxy() {
+        let mut tracks = [
+            rendition(1080, "HEVC"),
+            rendition(720, "H.264"),
+            rendition(720, "H.264"),
+        ];
+        tracks[0].is_source = true;
+        tracks[1].name = "720p30".into();
+        tracks[1].id = "other-720-30".into();
+        let mut saved = SavedQuality {
+            group: "previous-720".into(),
+            height: 720,
+            name: "720p60".into(),
+        };
+        assert_eq!(saved_rendition(&saved, &tracks, None), Some(2));
+        saved.group = tracks[1].id.clone();
+        assert_eq!(saved_rendition(&saved, &tracks, None), Some(1));
+        tracks[2].codec = "AV1";
+        assert_eq!(saved_rendition(&saved, &tracks, Some("AV1")), Some(2));
+        saved.group = "chunked".into();
+        assert_eq!(saved_rendition(&saved, &tracks, None), Some(0));
+        saved.group = ProxyQuality::FullHd.group().into();
+        assert_eq!(saved_rendition(&saved, &tracks, None), Some(0));
+        assert_eq!(saved_rendition(&saved, &tracks[1..], None), None);
+    }
+
+    #[cfg(not(feature = "official-only"))]
+    #[test]
+    fn choosing_auto_cancels_a_saved_quality_before_the_full_manifest_arrives() {
+        let ctx = egui::Context::default();
+        let player = HlsPlayer::new(1, ctx.clone(), &HlsSettings::default()).unwrap();
+        let fallback = rendition(360, "H.264");
+        let hd = rendition(1080, "H.264");
+        {
+            let mut state = player.native.borrow_mut();
+            state.channel = Some("test".into());
+            state.state.quality = fallback.key().to_owned();
+            state.variants = vec![fallback.clone()];
+        }
+        player
+            .restore_quality(&SavedQuality {
+                group: hd.key().to_owned(),
+                height: hd.height,
+                name: hd.name.clone(),
+            })
+            .unwrap();
+        player
+            .native
+            .borrow_mut()
+            .apply_manifest(vec![fallback.clone()], false, &ctx)
+            .unwrap();
+        assert!(player.native.borrow().pending_quality.is_some());
+        player.set_quality("auto").unwrap();
+        let mut state = player.native.borrow_mut();
+        state
+            .apply_manifest(vec![hd, fallback.clone()], true, &ctx)
+            .unwrap();
+        assert!(state.pending_quality.is_none() && state.automatic_quality);
+        assert_eq!(state.state.quality, fallback.key());
     }
 
     fn rendition(height: u32, codec: &'static str) -> Variant {

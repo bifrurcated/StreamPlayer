@@ -32,6 +32,8 @@ pub struct Quality {
     #[serde(default)]
     pub codec: String,
     #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
     pub audio_only: bool,
 }
 
@@ -102,6 +104,22 @@ impl Selection {
             seek: None,
             last: None,
         }
+    }
+
+    fn take_available_quality(&mut self) -> Option<String> {
+        self.quality.as_ref()?;
+        let tracks = &self.last.as_ref()?.qualities;
+        if !tracks.iter().any(|q| q.group != "auto" && !q.audio_only) {
+            return None;
+        }
+        let group = self.quality.take()?;
+        Some(
+            if group == "auto" || tracks.iter().any(|q| q.group == group) {
+                group
+            } else {
+                "auto".to_owned()
+            },
+        )
     }
 
     fn user_intent(&mut self, play: bool) {
@@ -557,7 +575,7 @@ impl Host {
             .borrow_mut()
             .as_mut()
             .filter(|s| s.ready)
-            .map(|s| (s.quality.take(), s.seek.take()));
+            .map(|s| (s.take_available_quality(), s.seek.take()));
         if let Some((quality, seek)) = pending {
             if let Some(q) = quality {
                 self.command("quality", json!({"quality":q}), true)?;
@@ -758,6 +776,8 @@ impl Host {
             {
                 self.sync_pause()?;
             }
+        }
+        if matches!(kind, "ready" | "state") {
             self.apply_pending()?;
         }
         if self.hold() && kind == "playing" {
@@ -802,6 +822,33 @@ mod tests {
         selection.user_intent(false);
         assert!(!selection.observed_pause(false));
         assert!(!selection.wants_play);
+    }
+
+    #[test]
+    fn web_quality_waits_for_tracks_and_falls_back_once_per_selection() {
+        let mut selection = Selection::new(Source::Channel("twitch".into()), 1, false);
+        selection.quality = Some("720p60".into());
+        assert!(selection.take_available_quality().is_none());
+        selection.last = Some(PlaybackState {
+            qualities: vec![Quality {
+                group: "auto".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(selection.take_available_quality().is_none());
+        selection.last.as_mut().unwrap().qualities.push(Quality {
+            group: "720p60".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            selection.take_available_quality().as_deref(),
+            Some("720p60")
+        );
+        assert!(selection.take_available_quality().is_none());
+        selection.quality = Some("missing".into());
+        assert_eq!(selection.take_available_quality().as_deref(), Some("auto"));
+        assert!(selection.take_available_quality().is_none());
     }
 
     #[test]

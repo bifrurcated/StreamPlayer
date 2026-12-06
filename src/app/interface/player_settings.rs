@@ -184,18 +184,19 @@ impl Desk {
                     .map(|choice| (quality, choice))
             });
             let proxy_selected = proxies.iter().flatten().any(|(_, choice)| choice.selected);
-            let automatic =
-                !proxy_selected && player.as_ref().is_some_and(|p| p.automatic_quality());
+            let automatic = !proxy_selected
+                && (player.as_ref().is_some_and(|p| p.automatic_quality())
+                    || self.state.quality == "auto");
             let label = self
                 .state
                 .qualities
                 .iter()
-                .find(|q| automatic && q.group == self.state.quality)
+                .find(|q| automatic && q.group != "auto" && q.group == self.state.quality)
                 .map_or_else(
                     || crate::i18n::text("Авто").into(),
                     |q| crate::i18n::format("Авто · {0}", &[q.name.to_string()]),
                 );
-            if ui.radio(automatic, label).clicked() && !automatic {
+            if ui.radio(automatic, label).clicked() {
                 group = Some("auto".to_owned());
             }
             for (quality, choice) in proxies.into_iter().flatten() {
@@ -204,9 +205,14 @@ impl Desk {
                 }
                 secondary(ui, choice.hint);
             }
-            for quality in self.state.qualities.iter().filter(|q| !q.audio_only) {
+            for quality in self
+                .state
+                .qualities
+                .iter()
+                .filter(|q| !q.audio_only && q.group != "auto")
+            {
                 let selected = !proxy_selected && !automatic && quality.group == self.state.quality;
-                if ui.radio(selected, &quality.name).clicked() && !selected {
+                if ui.radio(selected, &quality.name).clicked() {
                     group = Some(quality.group.clone());
                 }
             }
@@ -414,23 +420,31 @@ impl Desk {
     }
 
     fn select_player_quality(&mut self, group: &str) -> Result<()> {
-        self.player
+        let player = self
+            .player
             .as_ref()
-            .context(crate::i18n::text("Плеер не открыт"))?
-            .set_quality(group)?;
-        let previous = self.prefs.hls.codec.as_deref();
-        let codec = self
-            .state
-            .qualities
-            .iter()
-            .find(|q| q.group == group && !q.codec.is_empty())
-            .map(|q| q.codec.as_str());
-        if previous.is_some() && codec.is_some() && previous != codec {
-            let mut settings = self.prefs.hls.clone();
-            settings.codec = codec.map(str::to_owned);
-            self.apply_player_settings(settings)?;
+            .context(crate::i18n::text("Плеер не открыт"))?;
+        player.set_quality(group)?;
+        let track = self.state.qualities.iter().find(|q| q.group == group);
+        let saved = crate::preferences::SavedQuality {
+            group: group.to_owned(),
+            name: track.map_or_else(String::new, |q| q.name.clone()),
+            height: track.map_or(0, |q| q.height),
+        };
+        match self.prefs.engine {
+            Engine::Web => self.prefs.web_quality = Some(saved),
+            Engine::Hls => {
+                self.prefs.hls_quality = (group != "auto").then_some(saved);
+                let previous = self.prefs.hls.codec.as_deref();
+                let codec = track.map(|q| q.codec.as_str()).filter(|c| !c.is_empty());
+                if previous.is_some() && codec.is_some() && previous != codec {
+                    let mut settings = self.prefs.hls.clone();
+                    settings.codec = codec.map(str::to_owned);
+                    return self.apply_player_settings(settings);
+                }
+            }
         }
-        Ok(())
+        self.prefs.save()
     }
 
     fn apply_player_settings(&mut self, settings: crate::preferences::HlsSettings) -> Result<()> {
