@@ -59,6 +59,23 @@ impl Purpose {
         })
     }
 
+    fn retryable_navigation(&self, error: COREWEBVIEW2_WEB_ERROR_STATUS, http_status: i32) -> bool {
+        if matches!(self, Self::Telegram(start) if start.host_str() == Some("web.telegram.org")) {
+            if http_status >= 400 {
+                return matches!(http_status, 502 | 503 | 504);
+            }
+            return matches!(
+                error,
+                COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+            );
+        }
+        http_status < 400 && error == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+    }
+
     fn preview_landing(&self, uri: &str) -> bool {
         let Self::Telegram(start) = self else {
             return false;
@@ -446,27 +463,27 @@ impl AccountView {
                     args.WebErrorStatus(&mut error)?;
                 }
                 let mut http_status = 0;
-                if matches!(&host.purpose, Purpose::Telegram(url) if url.host_str() == Some("t.me"))
-                {
+                if matches!(&host.purpose, Purpose::Telegram(_)) {
                     if let Ok(detail) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
                         unsafe {
                             let _ = detail.HttpStatusCode(&mut http_status);
                         }
                     }
                 }
-                if http_status >= 400 {
+                if (!success.as_bool() || http_status >= 400)
+                    && host.purpose.retryable_navigation(error, http_status)
+                    && !host.auto_retried.replace(true)
+                {
+                    if let Err(error) = host.retry() {
+                        (host.notify)(Err(error));
+                    }
+                } else if http_status >= 400 {
                     (host.notify)(Err(anyhow::anyhow!("Telegram HTTP {http_status}")));
                 } else if success.as_bool() {
                     if let Purpose::TelegramReader(reader) = &host.purpose {
                         reader.request(reader.start_cursor);
                     }
                     (host.notify)(Ok(()));
-                } else if error == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
-                    && !host.auto_retried.replace(true)
-                {
-                    if let Err(error) = host.retry() {
-                        (host.notify)(Err(error));
-                    }
                 } else if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                     if let Purpose::PostLink(url) = &host.purpose {
                         (host.notify)(Err(anyhow::anyhow!(
@@ -644,6 +661,13 @@ mod tests {
             assert!(!preview.allows(link));
         }
         let client = Purpose::Telegram(channel.page(true));
+        assert!(client.retryable_navigation(COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT, 0));
+        assert!(client.retryable_navigation(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 503));
+        assert!(!client.retryable_navigation(COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT, 403));
+        assert!(
+            !client.retryable_navigation(COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID, 0)
+        );
+        assert!(!preview.retryable_navigation(COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT, 0));
         assert!(client.allows("https://web.telegram.org/k/#@example"));
         assert!(!client.allows("https://web.telegram.org.example/k/"));
         assert!(!client.allows("https://t.me/s/example"));

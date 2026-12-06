@@ -273,14 +273,8 @@ async fn connect(
         )
         .await
         .context("Tor bootstrap timed out")??;
-        // The reader validates its own t.me response. Telegram Web and public
-        // channel history can be reachable independently.
-        if !public_feed {
-            anyhow::ensure!(
-                can_open_telegram(Some(&format!("http://{address}"))).await,
-                "Telegram did not respond through Tor"
-            );
-        }
+        // Tor reported a working circuit. Let the actual page request use it
+        // without imposing the shorter direct-route discovery timeout on it.
         upstream = Some(address);
         child = Some(process);
     }
