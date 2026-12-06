@@ -1674,7 +1674,7 @@ impl Desk {
                 );
                 ui.checkbox(
                     &mut self.proxy_for_source,
-                    crate::i18n::text("Использовать указанный прокси только для 1080p Proxy"),
+                    crate::i18n::text("Использовать указанный прокси только для 1080p/1440p Proxy"),
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.add(

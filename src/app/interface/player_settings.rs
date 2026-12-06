@@ -177,8 +177,13 @@ impl Desk {
                 ui.ctx().request_repaint();
             }
         } else if self.state.qualities.iter().any(|q| !q.audio_only) {
-            let proxy = player.as_ref().and_then(|p| p.proxy_1080_choice());
-            let proxy_selected = proxy.as_ref().is_some_and(|choice| choice.selected);
+            let proxies = crate::playback::ProxyQuality::ALL.map(|quality| {
+                player
+                    .as_ref()?
+                    .proxy_choice(quality)
+                    .map(|choice| (quality, choice))
+            });
+            let proxy_selected = proxies.iter().flatten().any(|(_, choice)| choice.selected);
             let automatic =
                 !proxy_selected && player.as_ref().is_some_and(|p| p.automatic_quality());
             let label = self
@@ -193,13 +198,9 @@ impl Desk {
             if ui.radio(automatic, label).clicked() && !automatic {
                 group = Some("auto".to_owned());
             }
-            if let Some(choice) = proxy {
-                if ui
-                    .radio(choice.selected, crate::i18n::text("1080p Proxy"))
-                    .clicked()
-                    && !choice.selected
-                {
-                    group = Some(crate::playback::PROXY_1080.to_owned());
+            for (quality, choice) in proxies.into_iter().flatten() {
+                if ui.radio(choice.selected, quality.label()).clicked() && !choice.selected {
+                    group = Some(quality.group().to_owned());
                 }
                 secondary(ui, choice.hint);
             }

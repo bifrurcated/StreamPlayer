@@ -3,18 +3,21 @@ use crate::telegram::web_proxy::{Status as ProxyStatus, WebProxy};
 use crate::{
     player::{IdlePlayer, Player, PlayerEvent as MpvEvent, RtxStatus},
     preferences::HlsSettings,
-    stream::{self, Feed, HlsClient, LiveDelivery, LiveSession, LocalClip, Variant},
+    stream::{
+        self, same_rendition, Feed, HlsClient, LiveDelivery, LiveSession, LocalClip, Variant,
+    },
     web_player::{PlaybackState, PlayerEvent, Quality},
 };
 use anyhow::{Context, Result};
 use eframe::egui;
-use proxy::Proxy1080;
-pub(crate) use proxy::{ProxyChoice, PROXY_1080};
+pub(crate) use proxy::ProxyChoice;
+use proxy::ProxyState;
 use std::{
     cell::RefCell,
     sync::{atomic::Ordering, mpsc, Arc},
     time::{Duration, Instant},
 };
+pub(crate) use stream::ProxyQuality;
 
 pub trait Playback {
     fn open_channel(&self, channel: &str) -> Result<()>;
@@ -30,7 +33,7 @@ pub trait Playback {
         false
     }
     fn refresh_qualities(&self) {}
-    fn proxy_1080_choice(&self) -> Option<ProxyChoice> {
+    fn proxy_choice(&self, _quality: ProxyQuality) -> Option<ProxyChoice> {
         None
     }
     fn apply_hls_settings(&self, _options: &HlsSettings) -> Result<()> {
@@ -113,7 +116,7 @@ struct NativeState {
     player: Option<Player>,
     initializing: Option<mpsc::Receiver<Result<IdlePlayer>>>,
     live_client: HlsClient,
-    proxy_1080: Proxy1080,
+    proxies: [ProxyState; 2],
     options: HlsSettings,
     live: Option<LiveSession>,
     archive_live: bool,
@@ -279,7 +282,7 @@ impl NativeState {
         let index = self.preferred_index(&found, previous_video.or(old));
         let next = &found[index];
         let keep_playing = self.replay_start.is_some()
-            || self.state.quality == PROXY_1080
+            || ProxyQuality::from_group(&self.state.quality).is_some()
             || old.is_some_and(|v| same_rendition(v, next));
         if keep_playing && self.replay_start.is_some() {
             // Apply automatic upgrades after the viewer returns to the live edge.
@@ -340,11 +343,11 @@ impl NativeState {
             self.changed = true;
             self.upgrade_after = Instant::now() + UPGRADE_INTERVAL;
         }
-        if !self.automatic_quality
-            || self.audio_only
+        if self.audio_only
             || self.replay_start.is_some()
             || self.state.paused
-            || !matches!(self.proxy_1080, Proxy1080::Idle | Proxy1080::Failed(_))
+            || self.proxies.iter().any(ProxyState::pending)
+            || ProxyQuality::from_group(&self.state.quality).is_some()
         {
             return Ok(());
         }
@@ -353,6 +356,18 @@ impl NativeState {
         };
         let live = self.live.as_ref().unwrap();
         let now = Instant::now();
+        if !self.automatic_quality {
+            if live.delivery() == LiveDelivery::Parallel
+                && now >= self.upgrade_after
+                && live.take_slow_bandwidth().is_some()
+            {
+                if let Some(channel) = self.channel.as_deref() {
+                    live.refresh_fixed_route(&self.live_client, channel, current);
+                    self.upgrade_after = now + AFTER_SLOW_DOWNLOAD;
+                }
+            }
+            return Ok(());
+        }
         let codec = self.options.codec.as_deref();
         if let Some(limit) = live.take_slow_bandwidth() {
             live.cancel_upgrade();
@@ -375,12 +390,12 @@ impl NativeState {
         Ok(())
     }
 
-    fn proxy_failed(&mut self, message: String, out: &mut Vec<PlayerEvent>) {
-        if self.state.quality == PROXY_1080 {
+    fn proxy_failed(&mut self, quality: ProxyQuality, message: String, out: &mut Vec<PlayerEvent>) {
+        if self.state.quality == quality.group() {
             self.live.take();
             self.state.playing = false;
         }
-        self.proxy_1080 = Proxy1080::Failed(message.clone());
+        self.proxies[quality as usize] = ProxyState::Failed(message.clone());
         out.push(PlayerEvent::Notice(message));
     }
 
@@ -420,8 +435,12 @@ impl NativeState {
                 }
             }
         }
-        if let Some(channel) = self.channel.as_deref() {
-            if let Some(result) = self.proxy_1080.poll(
+        for quality in ProxyQuality::ALL {
+            let Some(channel) = self.channel.as_deref() else {
+                break;
+            };
+            if let Some(result) = self.proxies[quality as usize].poll(
+                quality,
                 ctx,
                 &self.live_client,
                 channel,
@@ -429,12 +448,14 @@ impl NativeState {
                 self.archive_live,
                 self.options.proxy.as_deref(),
             ) {
-                if let Err(error) = result.and_then(|(session, feed)| {
-                    self.install_live(session, feed, PROXY_1080.to_owned())?;
-                    self.automatic_quality = false;
-                    Ok(())
+                match result.and_then(|(session, feed)| {
+                    self.install_live(session, feed, quality.group().to_owned())
                 }) {
-                    self.proxy_failed(format!("{error:#}"), out);
+                    Ok(()) => {
+                        self.automatic_quality = false;
+                        self.proxies[quality.other() as usize] = ProxyState::Idle;
+                    }
+                    Err(error) => self.proxy_failed(quality, format!("{error:#}"), out),
                 }
             }
         }
@@ -465,10 +486,13 @@ impl NativeState {
                     self.state.playing = false;
                     out.push(PlayerEvent::Ended);
                 }
-                MpvEvent::Error(e) if self.state.quality == PROXY_1080 => self.proxy_failed(e, out),
                 MpvEvent::Error(e) => {
-                    self.state.playing = false;
-                    out.push(PlayerEvent::Error(e));
+                    if let Some(quality) = ProxyQuality::from_group(&self.state.quality) {
+                        self.proxy_failed(quality, e, out);
+                    } else {
+                        self.state.playing = false;
+                        out.push(PlayerEvent::Error(e));
+                    }
                 }
             }
         }
@@ -500,7 +524,7 @@ impl HlsPlayer {
                 initializing: None,
                 options: options.clone(),
                 live_client: stream::live_client(options)?,
-                proxy_1080: Proxy1080::Idle,
+                proxies: Default::default(),
                 live: None,
                 archive_live,
                 replay_start: None,
@@ -545,7 +569,7 @@ impl HlsPlayer {
                 })?;
             s.initializing = Some(rx);
         }
-        s.proxy_1080 = Proxy1080::Idle;
+        s.proxies = Default::default();
         s.channel = live.then(|| key.to_owned());
         s.start = start;
         s.variants.clear();
@@ -616,7 +640,8 @@ impl Playback for HlsPlayer {
         let current = s.variants.iter().position(|v| v.key() == s.state.quality);
         let next = if s.audio_only {
             current
-        } else if options.codec != old.codec && s.state.quality != PROXY_1080 {
+        } else if options.codec != old.codec && ProxyQuality::from_group(&s.state.quality).is_none()
+        {
             let height = current
                 .filter(|_| !s.automatic_quality || s.channel.is_some())
                 .map(|i| s.variants[i].height);
@@ -668,7 +693,7 @@ impl Playback for HlsPlayer {
             }
         }
         if let Some(client) = next_live_client {
-            s.proxy_1080 = Proxy1080::Idle;
+            s.proxies = Default::default();
             s.live_client = client;
             if let Some(channel) = &s.channel {
                 s.resolving = Some(self.resolve(channel, Some(&s.live_client)));
@@ -725,10 +750,9 @@ impl Playback for HlsPlayer {
             "{}",
             crate::i18n::text("Сначала выключите режим «Только аудио»")
         );
-        if group == PROXY_1080 {
-            let choice = s
-                .proxy_1080
-                .choice(&s.variants)
+        if let Some(quality) = ProxyQuality::from_group(group) {
+            let choice = s.proxies[quality as usize]
+                .choice(quality, &s.variants)
                 .context(crate::i18n::text("Качество недоступно"))?;
             if !choice.selected {
                 if let Some(live) = &s.live {
@@ -739,7 +763,8 @@ impl Playback for HlsPlayer {
                     .channel
                     .as_deref()
                     .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
-                state.proxy_1080.start(
+                state.proxies[quality as usize].start(
+                    quality,
                     state.options.proxy.as_deref(),
                     0,
                     &self.ctx,
@@ -747,8 +772,13 @@ impl Playback for HlsPlayer {
                     channel,
                     state.options.codec.as_deref(),
                 )?;
-                self.ctx.request_repaint();
             }
+            // Keep the active stream and its tunnel alive while the new track is probed.
+            let other = &mut s.proxies[quality.other() as usize];
+            if !matches!(other, ProxyState::Playing { .. }) {
+                *other = ProxyState::Idle;
+            }
+            self.ctx.request_repaint();
             return Ok(());
         }
         let auto = group == "auto";
@@ -784,7 +814,7 @@ impl Playback for HlsPlayer {
                 return Err(error);
             }
         }
-        s.proxy_1080 = Proxy1080::Idle;
+        s.proxies = Default::default();
         s.upgrade_after = Instant::now() + UPGRADE_INTERVAL;
         Ok(())
     }
@@ -825,7 +855,7 @@ impl Playback for HlsPlayer {
                 }
             }
         }
-        s.proxy_1080 = Proxy1080::Idle;
+        s.proxies = Default::default();
         s.video_quality = if enabled { previous_video } else { None };
         Ok(())
     }
@@ -853,8 +883,10 @@ impl Playback for HlsPlayer {
         let (start, feed) = live.rewind(time)?;
         live.cancel_upgrade();
         s.feed(feed, delivery)?;
-        if !matches!(s.proxy_1080, Proxy1080::Playing { .. }) {
-            s.proxy_1080 = Proxy1080::Idle;
+        for state in &mut s.proxies {
+            if !matches!(state, ProxyState::Playing { .. }) {
+                *state = ProxyState::Idle;
+            }
         }
         s.replay_start = Some(start);
         s.sync_pause()
@@ -881,13 +913,18 @@ impl Playback for HlsPlayer {
     fn automatic_quality(&self) -> bool {
         self.native.borrow().automatic_quality
     }
-    fn proxy_1080_choice(&self) -> Option<ProxyChoice> {
+    fn proxy_choice(&self, quality: ProxyQuality) -> Option<ProxyChoice> {
         let s = self.native.borrow();
         if s.channel.is_none() || s.audio_only {
             return None;
         }
-        let mut choice = s.proxy_1080.choice(&s.variants)?;
-        if matches!(s.proxy_1080, Proxy1080::Playing { .. }) {
+        let state = &s.proxies[quality as usize];
+        let mut choice = state.choice(quality, &s.variants)?;
+        if matches!(state, ProxyState::Idle) && s.options.proxy.is_none() {
+            choice.hint = format!("{} · {}", stream::quality_relay::provider(), choice.hint);
+        }
+        if matches!(state, ProxyState::Playing { .. }) {
+            choice.selected = !s.proxies.iter().any(ProxyState::pending);
             if let Some(live) = &s.live {
                 choice.hint = live.status();
             }
@@ -1089,14 +1126,25 @@ fn lower_quality(
         .map(|(index, _, _)| index)
 }
 
-fn same_rendition(a: &Variant, b: &Variant) -> bool {
-    a.key() == b.key() && a.id == b.id && a.height == b.height && a.codec == b.codec
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "official-only")]
+    #[test]
+    fn official_build_disables_native_playback_and_guest_lookup() {
+        assert!(HlsPlayer::new(1, egui::Context::default(), &HlsSettings::default()).is_err());
+        let result = stream::quality_relay::lookup("recrent", ProxyQuality::FullHd, None);
+        assert_eq!(
+            result
+                .err()
+                .expect("guest lookup must be disabled")
+                .to_string(),
+            "Native HLS disabled in this build"
+        );
+    }
+
+    #[cfg(not(feature = "official-only"))]
     #[test]
     fn controls_and_poll_remain_available_during_native_startup() {
         let player = HlsPlayer::new(1, egui::Context::default(), &HlsSettings::default()).unwrap();
@@ -1153,16 +1201,64 @@ mod tests {
     fn full_hd_proxy_is_an_explicit_live_video_choice() {
         let low = rendition(720, "H.264");
         let hd = rendition(1080, "H.264");
-        let idle = Proxy1080::Idle;
-        assert!(!idle.choice(std::slice::from_ref(&low)).unwrap().selected);
-        assert!(idle.choice(&[low.clone(), hd.clone()]).is_none());
-        assert!(idle.choice(&[]).is_none());
+        let idle = ProxyState::Idle;
+        assert!(
+            !idle
+                .choice(ProxyQuality::FullHd, std::slice::from_ref(&low))
+                .unwrap()
+                .selected
+        );
+        assert!(idle
+            .choice(ProxyQuality::FullHd, &[low.clone(), hd.clone()])
+            .is_none());
+        assert!(idle.choice(ProxyQuality::FullHd, &[]).is_none());
+        assert!(idle
+            .choice(ProxyQuality::QuadHd, std::slice::from_ref(&hd))
+            .is_some());
+        let quad = rendition(1440, "HEVC");
+        assert!(idle
+            .choice(ProxyQuality::QuadHd, &[low.clone(), quad])
+            .is_none());
         let mut audio = rendition(0, "");
         audio.audio_only = true;
-        assert!(idle.choice(&[audio]).is_none());
+        assert!(idle.choice(ProxyQuality::FullHd, &[audio]).is_none());
         assert!(live_delivery(&hd, true, false) == LiveDelivery::Parallel);
         assert!(live_delivery(&low, true, false) == LiveDelivery::LowLatency);
         assert!(live_delivery(&low, false, false) == LiveDelivery::Stable);
+    }
+
+    #[cfg(not(feature = "official-only"))]
+    #[test]
+    fn choosing_between_proxy_qualities_preserves_playing_video_and_cancels_stale_results() {
+        let player = HlsPlayer::new(1, egui::Context::default(), &HlsSettings::default()).unwrap();
+        let current = ProxyQuality::FullHd;
+        let next = ProxyQuality::QuadHd;
+        let (late, result) = mpsc::channel();
+        {
+            let mut s = player.native.borrow_mut();
+            s.channel = Some("test".into());
+            s.state.playing = true;
+            s.state.quality = current.group().to_owned();
+            s.variants.push(rendition(720, "H.264"));
+            s.proxies[current as usize] = ProxyState::Playing { _tunnel: None };
+            s.proxies[next as usize] = ProxyState::Searching {
+                tunnel: None,
+                result,
+                attempt: 0,
+            };
+        }
+        assert!(player.proxy_choice(next).unwrap().selected);
+        assert!(!player.proxy_choice(current).unwrap().selected);
+        player.set_quality(current.group()).unwrap();
+        assert!(late.send(Err(anyhow::anyhow!("stale"))).is_err());
+        assert!(player.proxy_choice(current).unwrap().selected);
+        player
+            .native
+            .borrow_mut()
+            .proxy_failed(next, "unavailable".into(), &mut Vec::new());
+        assert!(player.native.borrow().state.playing);
+        assert_eq!(player.native.borrow().state.quality, current.group());
+        assert_eq!(player.proxy_choice(next).unwrap().hint, "unavailable");
     }
 
     #[test]
@@ -1176,8 +1272,8 @@ mod tests {
             stream::http_client(Some(&format!("http://{}", server.local_addr().unwrap()))).unwrap()
         };
         let client = client_for(&first);
-        let mut variant = rendition(1080, "H.264");
-        variant.url = "http://live.invalid/1080/list".into();
+        let mut variant = rendition(1440, "H.264");
+        variant.url = "http://live.invalid/1440/list".into();
         variant.via_proxy = true;
         let (tx, result) = mpsc::channel();
         tx.send(Ok(stream::LiveRoute {
@@ -1187,7 +1283,7 @@ mod tests {
         }))
         .ok()
         .unwrap();
-        let mut choice = Proxy1080::Searching {
+        let mut choice = ProxyState::Searching {
             attempt: 0,
             tunnel: None,
             result,
@@ -1195,6 +1291,7 @@ mod tests {
         // The CDN has not sent any media yet. The decoder can already start buffering.
         let (_session, mut feed) = choice
             .poll(
+                ProxyQuality::QuadHd,
                 &egui::Context::default(),
                 &client,
                 "test",
@@ -1204,11 +1301,11 @@ mod tests {
             )
             .expect("no minimum throughput required")
             .unwrap();
-        assert!(matches!(choice, Proxy1080::Playing { .. }));
+        assert!(matches!(choice, ProxyState::Playing { .. }));
         let (done, served) = mpsc::channel();
         std::thread::spawn(move || {
-            let list = "http://live.invalid/1080/list";
-            let media = "http://live.invalid/1080/seg";
+            let list = "http://live.invalid/1440/list";
+            let media = "http://live.invalid/1440/seg";
             for (server, url, status, body) in [
                 (&first, list, "403 Forbidden", ""),
                 (
@@ -1239,18 +1336,30 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires packaged libmpv, desktop, Tor and a live channel with proxy-only Full HD"]
+    #[ignore = "requires packaged libmpv, desktop and a live channel with proxy-only Full HD"]
     fn watch_proxy_1080_then_return_to_direct() {
-        watch_proxy_playback(true);
+        watch_high_quality(ProxyQuality::FullHd, true, true);
     }
 
     #[test]
-    #[ignore = "requires packaged libmpv, desktop, Tor and a live channel with 720p and proxy-only Full HD"]
+    #[ignore = "requires packaged libmpv, desktop and a live channel with 720p and proxy-only Full HD"]
     fn buffered_proxy_playback_until_viewer_selects_720p() {
-        watch_proxy_playback(false);
+        watch_high_quality(ProxyQuality::FullHd, true, false);
     }
 
-    fn watch_proxy_playback(require_realtime: bool) {
+    #[test]
+    #[ignore = "requires packaged libmpv, desktop and a channel with proxy-only 1440p"]
+    fn watch_proxy_1440_then_return_to_direct() {
+        watch_high_quality(ProxyQuality::QuadHd, true, false);
+    }
+
+    #[test]
+    #[ignore = "requires packaged libmpv, desktop and a live channel with direct 1080p"]
+    fn measure_direct_1080_playback() {
+        watch_high_quality(ProxyQuality::FullHd, false, false);
+    }
+
+    fn watch_high_quality(quality: ProxyQuality, through_proxy: bool, require_realtime: bool) {
         use std::ptr::null_mut;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         let hwnd = unsafe {
@@ -1280,7 +1389,14 @@ mod tests {
         .unwrap();
         player.set_muted(true).unwrap();
         player.open_channel(&login).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(330);
+        let sample_seconds = std::env::var("TWITCH_TEST_SAMPLE_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(5, 180);
+        let deadline = Instant::now()
+            + Duration::from_secs(sample_seconds + if through_proxy { 300 } else { 70 });
+        let mut expected = quality.group().to_owned();
         let mut previous = None;
         let mut sample = None;
         let mut last_position = 0.;
@@ -1289,7 +1405,8 @@ mod tests {
         loop {
             assert!(
                 Instant::now() < deadline,
-                "Timed out waiting for playable Full HD"
+                "Timed out waiting for playable {}",
+                quality.resolution()
             );
             unsafe {
                 let mut msg = std::mem::zeroed();
@@ -1298,44 +1415,64 @@ mod tests {
                     DispatchMessageW(&msg);
                 }
             }
-            player.take_events();
+            for event in player.take_events() {
+                if let PlayerEvent::Error(reason) = event {
+                    panic!("{login}: {reason}");
+                }
+            }
             if previous.is_none() && !player.native.borrow().variants.is_empty() {
-                let choice = player
-                    .proxy_1080_choice()
-                    .expect("Channel already has native 1080p");
-                assert!(!choice.selected);
                 let key = player.native.borrow().state.quality.clone();
-                let (tx, rx) = mpsc::channel();
-                player.native.borrow_mut().proxy_1080 = Proxy1080::Searching {
-                    attempt: 0,
-                    tunnel: None,
-                    result: rx,
-                };
-                tx.send(Err(anyhow::anyhow!("test route unavailable")))
-                    .ok()
-                    .unwrap();
-                player.take_events();
-                assert!(!player.proxy_1080_choice().unwrap().selected);
-                assert_eq!(player.native.borrow().state.quality, key);
-                let (late, rx) = mpsc::channel();
-                player.native.borrow_mut().proxy_1080 = Proxy1080::Searching {
-                    attempt: 0,
-                    tunnel: None,
-                    result: rx,
-                };
-                player.set_quality(&key).unwrap();
-                assert!(late
-                    .send(Err(anyhow::anyhow!("cancelled request")))
-                    .is_err());
-                player.set_quality(PROXY_1080).unwrap();
-                assert_eq!(player.native.borrow().state.quality, key);
+                if through_proxy {
+                    let choice = player
+                        .proxy_choice(quality)
+                        .expect("Channel already has the requested quality directly");
+                    assert!(!choice.selected);
+                    let (tx, rx) = mpsc::channel();
+                    player.native.borrow_mut().proxies[quality as usize] = ProxyState::Searching {
+                        attempt: 0,
+                        tunnel: None,
+                        result: rx,
+                    };
+                    tx.send(Err(anyhow::anyhow!("test route unavailable")))
+                        .ok()
+                        .unwrap();
+                    player.take_events();
+                    assert!(!player.proxy_choice(quality).unwrap().selected);
+                    assert_eq!(player.native.borrow().state.quality, key);
+                    let (late, rx) = mpsc::channel();
+                    player.native.borrow_mut().proxies[quality as usize] = ProxyState::Searching {
+                        attempt: 0,
+                        tunnel: None,
+                        result: rx,
+                    };
+                    player.set_quality(&key).unwrap();
+                    assert!(late
+                        .send(Err(anyhow::anyhow!("cancelled request")))
+                        .is_err());
+                    player.set_quality(quality.group()).unwrap();
+                    assert_eq!(player.native.borrow().state.quality, key);
+                } else {
+                    let s = player.native.borrow();
+                    let v = s
+                        .variants
+                        .iter()
+                        .find(|v| !v.audio_only && v.height == quality.height())
+                        .expect("missing direct rendition");
+                    expected = v.key().to_owned();
+                    eprintln!(
+                        "{login}: direct {} {} {} bit/s",
+                        v.name, v.codec, v.bandwidth
+                    );
+                    drop(s);
+                    player.set_quality(&expected).unwrap();
+                }
                 previous = Some(key);
             }
             let s = player.native.borrow();
-            if let Proxy1080::Failed(error) = &s.proxy_1080 {
+            if let ProxyState::Failed(error) = &s.proxies[quality as usize] {
                 panic!("Proxy: {error}");
             }
-            if s.state.quality == PROXY_1080 && s.state.playing {
+            if s.state.quality == expected && s.state.playing {
                 if let Some(pos) = s
                     .player
                     .as_ref()
@@ -1349,7 +1486,7 @@ mod tests {
                         .unwrap()
                         .decoded_height_and_drops()
                         .expect("decoded video");
-                    assert_eq!(height, 1080);
+                    assert_eq!(height, quality.height());
                     let (start, first, initial_drops) = *sample.get_or_insert((now, pos, dropped));
                     if pos > last_position {
                         if last_position > 0. {
@@ -1358,12 +1495,15 @@ mod tests {
                         last_advance = now;
                         last_position = pos;
                     }
-                    if now - start >= Duration::from_secs(30) {
+                    if now - start >= Duration::from_secs(sample_seconds) {
                         longest_stall = longest_stall.max(now - last_advance);
                         eprintln!("{login} {height}p: {:.1}s presentation in {:.1}s, longest interval without advance {:.2}s, {} dropped frames", pos-first, (now-start).as_secs_f64(), longest_stall.as_secs_f64(), dropped.saturating_sub(initial_drops));
                         assert!(pos > first + 1., "Full HD never advanced after buffering");
                         if require_realtime {
-                            assert!(pos - first >= 28. && longest_stall < Duration::from_secs(2));
+                            assert!(
+                                pos - first >= sample_seconds as f64 - 2.
+                                    && longest_stall < Duration::from_secs(2)
+                            );
                         }
                         break;
                     }
@@ -1372,7 +1512,7 @@ mod tests {
             drop(s);
             std::thread::sleep(Duration::from_millis(50));
         }
-        let selected = if require_realtime {
+        let selected = if require_realtime || !through_proxy {
             previous.unwrap()
         } else {
             player
@@ -1386,7 +1526,10 @@ mod tests {
                 .to_owned()
         };
         player.set_quality(&selected).unwrap();
-        assert!(matches!(player.native.borrow().proxy_1080, Proxy1080::Idle));
+        assert!(matches!(
+            player.native.borrow().proxies[quality as usize],
+            ProxyState::Idle
+        ));
         assert_eq!(player.native.borrow().state.quality, selected);
         assert!(!player.automatic_quality());
         drop(player);

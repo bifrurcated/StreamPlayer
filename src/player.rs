@@ -506,7 +506,7 @@ impl Player {
             LiveDelivery::LowLatency => "profile=low-latency,cache=no,demuxer-readahead-secs=0.1",
             LiveDelivery::Adaptive { .. } => "cache=yes,cache-secs=4,demuxer-readahead-secs=4,cache-pause-initial=no,cache-pause-wait=1",
             LiveDelivery::Stable => "cache=yes,cache-secs=3,demuxer-readahead-secs=3,cache-pause-initial=yes,cache-pause-wait=1",
-            LiveDelivery::Proxy1080 => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=no,cache-pause-wait=1",
+            LiveDelivery::ProxyVideo => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=no,cache-pause-wait=1",
             LiveDelivery::Parallel => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=yes,cache-pause-wait=6",
         };
         let result = self.load(&url, options);

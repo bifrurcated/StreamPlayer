@@ -376,9 +376,18 @@ mod tests {
             3
         );
         assert!(result[0].is_source && !result[1].is_source);
-        let existing =
-            with_higher_qualities(result.clone(), || panic!("unnecessary secondary request"));
-        assert_eq!(existing[0].height, 1080);
+        let quad = with_higher_qualities(result, || {
+            variants(
+                "#EXTM3U\n#EXT-X-STREAM-INF:VIDEO=\"chunked\",RESOLUTION=2560x1440\nextra1440",
+                &url,
+            )
+        });
+        assert_eq!(
+            quad.iter().map(|v| v.height).collect::<Vec<_>>(),
+            [1440, 1080, 720, 360]
+        );
+        assert_eq!(quad.iter().filter(|v| v.is_source).count(), 1);
+        with_higher_qualities(quad, || panic!("unnecessary secondary request"));
         let fallback = with_higher_qualities(primary.clone(), || anyhow::bail!("offline"));
         assert_eq!(fallback[0].key(), primary[0].key());
         assert_eq!(fallback.len(), primary.len());

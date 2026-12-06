@@ -10,9 +10,7 @@ struct Prepared {
 
 impl Prepared {
     fn fetch(client: &HlsClient, variant: Variant, startup_lag: Option<usize>) -> Result<Self> {
-        let response = http(client.get(&variant.url).send())?;
-        let base = response.url().clone();
-        let list = hls::playlist(&text_response(response)?, &base)?;
+        let list = media_playlist(client, &variant.url)?;
         let mut complete: Vec<_> = list.segments.into_iter().filter(|s| !s.prefetch).collect();
         let index = complete
             .len()
@@ -70,11 +68,22 @@ fn alignment(candidate: &Segment, current: &Segment) -> std::cmp::Ordering {
 }
 
 impl RenditionSwitch {
-    pub(super) fn pending(&self) -> bool {
-        self.stage.is_some()
+    // Keep downloading the full batch while a route is being probed. Split only
+    // at a prepared segment, so the old and new playlists meet at its boundary.
+    pub(super) fn batch_len(&mut self, segments: &[Segment]) -> usize {
+        self.poll_preparation();
+        if let Some(Stage::Buffered(candidate)) = &self.stage {
+            if let Some(i) = segments
+                .iter()
+                .position(|s| alignment(&candidate.segment, s).is_eq())
+            {
+                return i.max(1);
+            }
+        }
+        segments.len()
     }
 
-    fn at_boundary(&mut self, current: &Segment) -> Option<Prepared> {
+    fn poll_preparation(&mut self) {
         if self
             .expires
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -85,10 +94,14 @@ impl RenditionSwitch {
         if let Some(Stage::Downloading(rx)) = &self.stage {
             match rx.try_recv() {
                 Ok(Ok(prepared)) => self.stage = Some(Stage::Buffered(prepared)),
-                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Empty) => (),
                 _ => self.stage = None,
             }
         }
+    }
+
+    fn at_boundary(&mut self, current: &Segment) -> Option<Prepared> {
+        self.poll_preparation();
         let Some(Stage::Buffered(candidate)) = &self.stage else {
             return None;
         };
@@ -108,6 +121,28 @@ impl RenditionSwitch {
 
 impl LiveSession {
     pub(crate) fn prepare_upgrade(&self, client: &HlsClient, variant: &Variant) {
+        let (client, variant) = (client.clone(), variant.clone());
+        self.prepare_switch("hls-auto-probe", move || {
+            Prepared::fetch(&client, variant, None)
+        });
+    }
+
+    pub(crate) fn refresh_fixed_route(&self, client: &HlsClient, channel: &str, current: &Variant) {
+        let (client, channel, current) = (client.clone(), channel.to_owned(), current.clone());
+        self.prepare_switch("hls-route-probe", move || {
+            let fresh = resolve(&client, &channel, true)?
+                .into_iter()
+                .find(|v| !v.audio_only && same_rendition(v, &current))
+                .context(crate::i18n::text("Качество недоступно"))?;
+            Prepared::fetch(&client, fresh, None)
+        });
+    }
+
+    fn prepare_switch(
+        &self,
+        event: &'static str,
+        prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
+    ) {
         let mut switch = self.shared.rendition.lock().unwrap();
         if switch.stage.is_some() || switch.applied.is_some() {
             return;
@@ -115,10 +150,9 @@ impl LiveSession {
         switch.expires = Some(Instant::now() + Duration::from_secs(18));
         let (tx, rx) = mpsc::channel();
         switch.stage = Some(Stage::Downloading(rx));
-        let (client, variant) = (client.clone(), variant.clone());
         thread::spawn(move || {
-            let result = Prepared::fetch(&client, variant, None);
-            crate::diagnostics::log(json!({"event":"hls-auto-probe","ready":result.is_ok()}));
+            let result = prepare();
+            crate::diagnostics::log(json!({"event":event,"ready":result.is_ok()}));
             let _ = tx.send(result);
         });
     }
@@ -244,9 +278,10 @@ impl Pump {
             Some((candidate.variant.key().to_owned(), new_reader));
         self.segment(client, &segment, shared, archive, Some(candidate.bytes))?;
         crate::diagnostics::log(
-            json!({"event":"hls-auto-upgrade","from":variant.height,"to":candidate.variant.height}),
+            json!({"event":if variant.height == candidate.variant.height {"hls-route-switch"} else {"hls-auto-upgrade"},"from":variant.height,"to":candidate.variant.height}),
         );
         *variant = candidate.variant;
+        shared.split_media.store(true, Ordering::Release);
         *shared.download.lock().unwrap() = DownloadMonitor::default();
         Ok(true)
     }

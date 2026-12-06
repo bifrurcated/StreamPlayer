@@ -1,7 +1,5 @@
 use super::*;
 
-pub(crate) const PROXY_1080: &str = "proxy-1080p";
-
 pub(crate) struct ProxyChoice {
     pub selected: bool,
     pub hint: String,
@@ -10,9 +8,10 @@ pub(crate) struct ProxyChoice {
 type LookupResult = Result<stream::LiveRoute>;
 
 #[derive(Default)]
-pub(super) enum Proxy1080 {
+pub(super) enum ProxyState {
     #[default]
     Idle,
+    Guest(mpsc::Receiver<LookupResult>),
     Connecting(Arc<WebProxy>, usize),
     Retry {
         at: Instant,
@@ -29,34 +28,39 @@ pub(super) enum Proxy1080 {
     Failed(String),
 }
 
-impl Proxy1080 {
-    pub fn choice(&self, variants: &[Variant]) -> Option<ProxyChoice> {
-        let has_video = variants.iter().any(|v| !v.audio_only);
-        let native_hd = variants.iter().any(|v| !v.audio_only && v.height == 1080);
-        let selected = matches!(
+impl ProxyState {
+    pub fn pending(&self) -> bool {
+        matches!(
             self,
-            Self::Connecting(..)
-                | Self::Retry { .. }
-                | Self::Searching { .. }
-                | Self::Playing { .. }
-        );
+            Self::Guest(_) | Self::Connecting(..) | Self::Retry { .. } | Self::Searching { .. }
+        )
+    }
+
+    pub fn choice(&self, quality: ProxyQuality, variants: &[Variant]) -> Option<ProxyChoice> {
+        let has_video = variants.iter().any(|v| !v.audio_only);
+        let native_hd = variants
+            .iter()
+            .any(|v| !v.audio_only && v.height == quality.height());
+        let selected = self.pending() || matches!(self, Self::Playing { .. });
         if !has_video || (native_hd && !selected) {
             return None;
         }
         let hint = match self {
-            Self::Idle => crate::i18n::text(
-                "При выборе плеер попробует подключиться через прокси для просмотра в 1080p.",
-            )
-            .into(),
+            Self::Idle => crate::i18n::format(
+                "При выборе плеер попробует подключиться через прокси для просмотра в {0}.",
+                &[quality.resolution()],
+            ),
             Self::Connecting(tunnel, _) => match tunnel.status() {
                 ProxyStatus::Connecting { attempt, progress } => {
                     crate::telegram::web_proxy::progress_label(attempt, progress)
                 }
                 _ => crate::i18n::text("Обновление списка качеств…").into(),
             },
-            Self::Retry { .. } => crate::i18n::format(
-                "Переподключение · {0}",
-                &[crate::i18n::text("1080p Proxy").to_owned()],
+            Self::Retry { .. } => crate::i18n::format("Переподключение · {0}", &[quality.label()]),
+            Self::Guest(_) => format!(
+                "{} · {}",
+                stream::quality_relay::provider(),
+                crate::i18n::text("Обновление списка качеств…")
             ),
             Self::Searching { .. } => crate::i18n::text("Обновление списка качеств…").into(),
             Self::Playing { .. } => crate::i18n::text("Ожидание сегментов эфира").into(),
@@ -67,6 +71,7 @@ impl Proxy1080 {
 
     pub fn start(
         &mut self,
+        quality: ProxyQuality,
         address: Option<&str>,
         attempt: usize,
         ctx: &egui::Context,
@@ -76,6 +81,7 @@ impl Proxy1080 {
     ) -> Result<()> {
         *self = if let Some(address) = address {
             Self::search(
+                quality,
                 address.to_owned(),
                 None,
                 ctx,
@@ -84,6 +90,16 @@ impl Proxy1080 {
                 codec,
                 attempt,
             )
+        } else if attempt == 0 {
+            let (tx, rx) = mpsc::channel();
+            let (ctx, channel, codec) = (ctx.clone(), channel.to_owned(), codec.map(str::to_owned));
+            std::thread::spawn(move || {
+                let route = stream::quality_relay::lookup(&channel, quality, codec.as_deref());
+                if tx.send(route).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+            Self::Guest(rx)
         } else {
             Self::Connecting(WebProxy::for_twitch(ctx)?, attempt)
         };
@@ -91,6 +107,7 @@ impl Proxy1080 {
     }
 
     fn search(
+        quality: ProxyQuality,
         address: String,
         tunnel: Option<Arc<WebProxy>>,
         ctx: &egui::Context,
@@ -109,7 +126,8 @@ impl Proxy1080 {
         let builtin = tunnel.is_some();
         std::thread::spawn(move || {
             let found = stream::http_client(Some(&address)).and_then(|proxy| {
-                stream::resolve_proxy_1080(
+                stream::resolve_proxy_video(
+                    quality,
                     &proxy,
                     builtin.then_some(&normal),
                     &channel,
@@ -127,8 +145,25 @@ impl Proxy1080 {
         }
     }
 
+    fn play(
+        &mut self,
+        route: stream::LiveRoute,
+        channel: &str,
+        archive: bool,
+    ) -> Result<(LiveSession, Feed)> {
+        let session =
+            LiveSession::start_route(route, channel.to_owned(), archive, LiveDelivery::ProxyVideo)?;
+        let tunnel = match self {
+            Self::Searching { tunnel, .. } => tunnel.take(),
+            _ => None,
+        };
+        *self = Self::Playing { _tunnel: tunnel };
+        Ok(session)
+    }
+
     pub fn poll(
         &mut self,
+        quality: ProxyQuality,
         ctx: &egui::Context,
         normal: &HlsClient,
         channel: &str,
@@ -137,12 +172,23 @@ impl Proxy1080 {
         proxy_address: Option<&str>,
     ) -> Option<Result<(LiveSession, Feed)>> {
         match self {
+            Self::Guest(result) => match result.try_recv() {
+                Ok(Ok(route)) => return Some(self.play(route, channel, archive)),
+                Err(mpsc::TryRecvError::Empty) => (),
+                _ => match WebProxy::for_twitch(ctx) {
+                    Ok(tunnel) => {
+                        *self = Self::Connecting(tunnel, 0);
+                        ctx.request_repaint();
+                    }
+                    Err(e) => return Some(Err(e)),
+                },
+            },
             Self::Retry { at, attempt } => {
                 let wait = at.saturating_duration_since(Instant::now());
                 if wait.is_zero() {
                     let attempt = *attempt;
                     if let Err(error) =
-                        self.start(proxy_address, attempt, ctx, normal, channel, codec)
+                        self.start(quality, proxy_address, attempt, ctx, normal, channel, codec)
                     {
                         return Some(Err(error));
                     }
@@ -154,6 +200,7 @@ impl Proxy1080 {
             Self::Connecting(tunnel, attempt) => match tunnel.status() {
                 ProxyStatus::Ready(address) => {
                     *self = Self::search(
+                        quality,
                         address,
                         Some(tunnel.clone()),
                         ctx,
@@ -166,34 +213,24 @@ impl Proxy1080 {
                 ProxyStatus::Failed => {
                     return Some(Err(anyhow::anyhow!(
                         "{}",
-                        crate::i18n::text("Не удалось подключиться к прокси для 1080p.")
+                        crate::i18n::format(
+                            "Не удалось подключиться к прокси для {0}.",
+                            &[quality.resolution()]
+                        )
                     )))
                 }
                 ProxyStatus::Connecting { .. } => (),
             },
             Self::Searching {
-                tunnel,
-                result,
-                attempt,
+                result, attempt, ..
             } => match result.try_recv() {
-                Ok(Ok(route)) => {
-                    let session = LiveSession::start_route(
-                        route,
-                        channel.to_owned(),
-                        archive,
-                        LiveDelivery::Proxy1080,
-                    );
-                    *self = Self::Playing {
-                        _tunnel: tunnel.take(),
-                    };
-                    return Some(session);
-                }
+                Ok(Ok(route)) => return Some(self.play(route, channel, archive)),
                 Ok(Err(error)) => {
                     let Some(delay) = crate::network_retry::after_timeout(&error, *attempt) else {
                         return Some(Err(error));
                     };
                     crate::diagnostics::log(
-                        serde_json::json!({"event":"hls-full-hd-connect-retry","attempt":*attempt+1}),
+                        serde_json::json!({"event":"hls-proxy-connect-retry","height":quality.height(),"attempt":*attempt+1}),
                     );
                     *self = Self::Retry {
                         at: Instant::now() + delay,
@@ -204,7 +241,10 @@ impl Proxy1080 {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Some(Err(anyhow::anyhow!(
                         "{}",
-                        crate::i18n::text("Не удалось подключиться к прокси для 1080p.")
+                        crate::i18n::format(
+                            "Не удалось подключиться к прокси для {0}.",
+                            &[quality.resolution()]
+                        )
                     )))
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -215,7 +255,7 @@ impl Proxy1080 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "official-only")))]
 #[test]
 fn timed_out_lookup_retries_in_background_and_keeps_the_custom_proxy() {
     let client = stream::http_client(None).unwrap();
@@ -223,7 +263,7 @@ fn timed_out_lookup_retries_in_background_and_keeps_the_custom_proxy() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (tx, result) = mpsc::channel();
-    let mut state = Proxy1080::Searching {
+    let mut state = ProxyState::Searching {
         tunnel: None,
         result,
         attempt: 0,
@@ -231,19 +271,35 @@ fn timed_out_lookup_retries_in_background_and_keeps_the_custom_proxy() {
     let timeout = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut));
     assert!(tx.send(Err(timeout)).is_ok());
     assert!(state
-        .poll(&ctx, &client, "test", None, false, Some(&address))
+        .poll(
+            ProxyQuality::QuadHd,
+            &ctx,
+            &client,
+            "test",
+            None,
+            false,
+            Some(&address)
+        )
         .is_none());
-    let Proxy1080::Retry { at, attempt } = &mut state else {
+    let ProxyState::Retry { at, attempt } = &mut state else {
         panic!("retry must stay selected")
     };
     assert_eq!(*attempt, 1);
     *at = Instant::now();
     assert!(state
-        .poll(&ctx, &client, "test", None, false, Some(&address))
+        .poll(
+            ProxyQuality::QuadHd,
+            &ctx,
+            &client,
+            "test",
+            None,
+            false,
+            Some(&address)
+        )
         .is_none());
     assert!(matches!(
         state,
-        Proxy1080::Searching {
+        ProxyState::Searching {
             tunnel: None,
             attempt: 1,
             ..
@@ -269,7 +325,15 @@ fn timed_out_lookup_retries_in_background_and_keeps_the_custom_proxy() {
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(result) = state.poll(&ctx, &client, "test", None, false, Some(&address)) {
+        if let Some(result) = state.poll(
+            ProxyQuality::QuadHd,
+            &ctx,
+            &client,
+            "test",
+            None,
+            false,
+            Some(&address),
+        ) {
             assert!(result.is_err());
             break;
         }
