@@ -12,7 +12,7 @@ mod chat;
 mod emotes;
 
 pub(crate) use about::{web_url, ChannelPanels, InfoPanel, ProfileLink};
-pub(crate) use auth::{AccountProfile, WebAuthorization, REDIRECT};
+pub(crate) use auth::{AccountProfile, REDIRECT};
 pub use catalog::{BroadcasterRole, Channel, ChannelWeek, Clip, ClipPage, Video, VideoPage};
 pub use chat::ChatMessage;
 pub use emotes::{Emote, EmoteSet};
@@ -168,7 +168,13 @@ fn official_build_requires_a_session_for_catalog_and_blocks_discovery_graphql() 
     let services = Services::for_test();
     assert!(services.use_helix());
     let guest_error = services.featured(None).unwrap_err();
-    assert_eq!(guest_error.to_string(), crate::i18n::text("Войдите в аккаунт Twitch"));
+    assert_eq!(
+        guest_error.to_string(),
+        crate::i18n::text("Войдите в аккаунт Twitch")
+    );
     let error = services.discovery_query("", Value::Null).unwrap_err();
-    assert_eq!(error.to_string(), "Internal Twitch API disabled in this build");
+    assert_eq!(
+        error.to_string(),
+        "Internal Twitch API disabled in this build"
+    );
 }

@@ -146,6 +146,7 @@ mod tests {
         assert_eq!(period.end - period.start, time::Duration::hours(23));
         let clip_at = |at: OffsetDateTime| Clip {
             id: "clip".into(),
+            game_id: String::new(),
             title: String::new(),
             creator_name: String::new(),
             thumbnail_url: String::new(),
@@ -164,6 +165,7 @@ mod tests {
     fn matching_and_date_sorting_use_title_creator_and_actual_timestamp() {
         let clip = |id: &str, title: &str, author: &str, date: &str| Clip {
             id: id.into(),
+            game_id: id.into(),
             title: title.into(),
             creator_name: author.into(),
             thumbnail_url: String::new(),
@@ -174,15 +176,44 @@ mod tests {
         let a = clip("a", "Лучший матч", "Зритель", "2026-12-03T00:30:00+03:00");
         let b = clip("b", "Финал", "Автор Матча", "2026-12-02T22:00:00Z");
         let c = clip("c", "Комментатор", "Архив", "unknown");
-        assert!(clip_matches(&a, "матч"));
-        assert!(clip_matches(&b, "матч"));
-        assert!(!clip_matches(&c, "матч"));
+        assert!(clip_matches(&a, "матч", None));
+        assert!(clip_matches(&b, "матч", Some("b")));
+        assert!(!clip_matches(&a, "матч", Some("b")));
+        assert!(!clip_matches(&c, "матч", Some("c")));
+        assert!(clip_matches(&c, "", Some("c")));
         let mut clips = [&a, &c, &b];
         ClipSort::Newest.apply(&mut clips);
         assert_eq!(clips.map(|c| c.id.as_str()), ["b", "a", "c"]);
         ClipSort::Oldest.apply(&mut clips);
         assert_eq!(clips.map(|c| c.id.as_str()), ["a", "b", "c"]);
     }
+    #[test]
+    fn category_filter_includes_later_pages_and_clears_without_losing_clips() {
+        let mut feed = ClipFeed::default();
+        let page = |id: &str, game_id: &str, cursor: Option<&str>| ClipPage {
+            clips: vec![serde_json::from_value(serde_json::json!({
+                "id": id, "game_id": game_id, "title": "Финал", "creator_name": "Автор",
+                "created_at": "2026-12-03T00:00:00Z", "duration": 10.0,
+                "view_count": 1, "thumbnail_url": ""
+            }))
+            .unwrap()],
+            cursor: cursor.map(str::to_owned),
+        };
+        let count = |feed: &ClipFeed, category| {
+            feed.items
+                .iter()
+                .filter(|clip| clip_matches(clip, "финал", category))
+                .count()
+        };
+        feed.finish(Ok(page("first", "", Some("next"))));
+        assert_eq!(count(&feed, Some("509658")), 0);
+        assert_eq!(feed.cursor.as_deref(), Some("next"));
+        feed.finish(Ok(page("second", "509658", None)));
+        assert_eq!(count(&feed, Some("509658")), 1);
+        assert_eq!(count(&feed, None), 2);
+        assert!(feed.cursor.is_none());
+    }
+
     #[test]
     fn oldest_history_retries_the_same_range_and_ignores_overlapping_clips() {
         let date = |text| OffsetDateTime::parse(text, &Rfc3339).unwrap();
@@ -199,6 +230,7 @@ mod tests {
         assert_eq!(archive.begin(Some(created), now), Some(first.clone()));
         let clip = |id: &str, timestamp: OffsetDateTime| Clip {
             id: id.into(),
+            game_id: String::new(),
             title: id.into(),
             creator_name: String::new(),
             thumbnail_url: String::new(),
@@ -243,10 +275,11 @@ mod tests {
     }
 }
 
-pub(super) fn clip_matches(clip: &Clip, query: &str) -> bool {
-    query.is_empty()
-        || clip.title.to_lowercase().contains(query)
-        || clip.creator_name.to_lowercase().contains(query)
+pub(super) fn clip_matches(clip: &Clip, query: &str, game_id: Option<&str>) -> bool {
+    game_id.is_none_or(|id| clip.game_id == id)
+        && (query.is_empty()
+            || clip.title.to_lowercase().contains(query)
+            || clip.creator_name.to_lowercase().contains(query))
 }
 
 #[derive(Default)]
@@ -376,15 +409,28 @@ fn clip_snapshot_end(now: OffsetDateTime) -> OffsetDateTime {
     minute_boundary(now, 1)
 }
 
+#[derive(Default)]
+pub(super) struct ClipCategoryPicker {
+    pub selected: Option<crate::services::discovery::CategoryCard>,
+    pub query: String,
+    pub options: browse::Cards<crate::services::discovery::CategoryCard>,
+    pub request: u64,
+    pub search_after: Option<Instant>,
+}
+
 pub(super) struct ChannelMedia {
+    pub telegram: super::telegram::TelegramHistory,
     pub social_links: Vec<ProfileLink>,
     pub panels: Option<Reply<ChannelPanels>>,
     pub panels_loading: bool,
     pub followers: Option<u64>,
     pub followers_requested: bool,
+    pub following: Option<bool>,
+    pub next_follow_check: Option<Instant>,
     pub clip_filter: ClipFilter,
     pub clip_sort: ClipSort,
     pub clip_query: String,
+    pub clip_category: ClipCategoryPicker,
     pub clip_visible: usize,
     pub clip_dates: Option<ClipDates>,
     pub clip_calendar_rect: Option<egui::Rect>,
@@ -398,14 +444,18 @@ pub(super) struct ChannelMedia {
 impl Default for ChannelMedia {
     fn default() -> Self {
         Self {
+            telegram: Default::default(),
             social_links: Vec::new(),
             panels: None,
             panels_loading: false,
             followers: None,
             followers_requested: false,
+            following: None,
+            next_follow_check: None,
             clip_filter: ClipFilter::default(),
             clip_sort: ClipSort::default(),
             clip_query: String::new(),
+            clip_category: Default::default(),
             clip_visible: 24,
             clip_dates: None,
             clip_calendar_rect: None,
@@ -447,6 +497,22 @@ impl Desk {
         self.job(move |s| {
             Event::Followers(id, s.channel_followers(&channel, &login).ok().flatten())
         });
+    }
+
+    pub(super) fn check_channel_follow(&mut self, channel: &Channel) {
+        let now = Instant::now();
+        if !self.services.can_read_follows()
+            || self
+                .channel_media
+                .next_follow_check
+                .is_some_and(|next| next > now)
+        {
+            return;
+        }
+        self.channel_media.next_follow_check = Some(now + Duration::from_secs(25));
+        let broadcaster = channel.id.clone();
+        let epoch = self.state.channel_epoch;
+        self.job(move |s| Event::ChannelFollow(epoch, s.follows_channel(&broadcaster).ok()));
     }
 
     pub(super) fn load_oldest_clips(&mut self, channel: &Channel) {

@@ -271,6 +271,16 @@ impl Artwork {
     }
 
     pub fn cover(&mut self, ui: &egui::Ui, url: &str, rect: egui::Rect) -> bool {
+        self.cover_rounded(ui, url, rect, 0)
+    }
+
+    pub fn cover_rounded(
+        &mut self,
+        ui: &egui::Ui,
+        url: &str,
+        rect: egui::Rect,
+        radius: u8,
+    ) -> bool {
         if !ui.is_rect_visible(rect) || !rect.is_positive() {
             return false;
         }
@@ -285,7 +295,10 @@ impl Artwork {
                 rect.height() / (factor * size.y),
             ),
         );
-        ui.painter().image(id, rect, uv, egui::Color32::WHITE);
+        egui::Image::new((id, rect.size()))
+            .uv(uv)
+            .corner_radius(radius)
+            .paint_at(ui, rect);
         true
     }
 }

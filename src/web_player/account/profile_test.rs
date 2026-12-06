@@ -10,13 +10,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
-fn pump_until(mut ready: impl FnMut() -> bool) {
+fn pump_until(ready: impl FnMut() -> bool) {
+    pump_for(Duration::from_secs(30), ready);
+}
+
+fn pump_for(limit: Duration, mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
-        assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "WebView2 timed out"
-        );
+        assert!(start.elapsed() < limit, "WebView2 timed out");
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -31,7 +32,7 @@ fn pump_until(mut ready: impl FnMut() -> bool) {
 fn cleared_account(hwnd: isize) -> Rc<AccountView> {
     let done = Rc::new(RefCell::new(None));
     let result = done.clone();
-    let account = AccountView::open(hwnd, AccountProfile::A, None, move |r| {
+    let account = AccountView::clear(hwnd, AccountProfile::A, move |r| {
         result.replace(Some(r));
     })
     .unwrap();
@@ -166,147 +167,6 @@ fn hls_guest_chat_loads_in_a_standalone_webview() {
 }
 
 #[test]
-#[ignore = "requires Twitch, WebView2 and a fresh test LOCALAPPDATA"]
-fn shared_oauth_opens_twitch_and_returns_to_the_original_request() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, IsWindowVisible, ShowWindow, SW_SHOWNA, WS_CHILD,
-        WS_CLIPCHILDREN,
-    };
-    let hwnd = isolated_window();
-    let surface = unsafe {
-        ShowWindow(hwnd, SW_SHOWNA);
-        CreateWindowExW(
-            0,
-            w!("STATIC").as_ptr(),
-            std::ptr::null(),
-            WS_CHILD | WS_CLIPCHILDREN,
-            24,
-            24,
-            460,
-            420,
-            hwnd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert!(!surface.is_null());
-    assert_eq!(unsafe { IsWindowVisible(surface) }, 0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let services = crate::services::Services::new().unwrap();
-        services.sign_in(
-            "gvelwlmsl2d1fkw4cjz9kbfkegcqg7",
-            AccountProfile::A,
-            &std::sync::atomic::AtomicBool::new(false),
-            |request| tx.send(request).map_err(|_| anyhow::anyhow!("closed")),
-        )
-    });
-    let request = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let state = request
-        .url
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .unwrap()
-        .1
-        .into_owned();
-    let error = Rc::new(RefCell::new(None));
-    let errors = error.clone();
-    let account = AccountView::open(
-        surface as isize,
-        AccountProfile::A,
-        Some(request),
-        move |r| {
-            if let Err(e) = r {
-                errors.replace(Some(e.to_string()));
-            }
-        },
-    )
-    .unwrap();
-    pump_until(|| account.controller.borrow().is_some() || error.borrow().is_some());
-    assert!(error.borrow().is_none(), "{error:?}");
-    eprintln!("Login controller created");
-    let view = unsafe {
-        account
-            .controller
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .CoreWebView2()
-            .unwrap()
-    };
-    unsafe {
-        ShowWindow(surface, SW_SHOWNA);
-    }
-    account.resize().unwrap();
-    pump_until(|| account.login_ready() || error.borrow().is_some());
-    assert!(error.borrow().is_none(), "{error:?}");
-    eprintln!("Twitch navigation completed");
-    let controller = account.controller.borrow().as_ref().unwrap().clone();
-    let mut visible = BOOL::default();
-    let mut bounds = RECT::default();
-    unsafe {
-        controller.IsVisible(&mut visible).unwrap();
-        controller.Bounds(&mut bounds).unwrap();
-    }
-    assert!(visible.as_bool());
-    assert_eq!((bounds.right, bounds.bottom), (460, 420));
-    let script_result = Rc::new(RefCell::new(None));
-    let started = Instant::now();
-    loop {
-        let ready = script_result.clone();
-        let probe =
-            webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
-                ready.replace(Some(status.map(|_| value)));
-                Ok(())
-            }));
-        // Twitch renders the form asynchronously. Check only page metadata and field geometry.
-        unsafe {
-            view.ExecuteScript(
-                w!("({host:location.hostname,path:location.pathname,title:document.title,viewport:innerWidth,text:document.body?.innerText.length,inputs:document.querySelectorAll('input').length,visible:[...document.querySelectorAll('input')].some(i => i.type !== 'hidden' && i.getBoundingClientRect().width > 0 && i.getBoundingClientRect().height > 0)})"),
-                &probe,
-            ).unwrap();
-        }
-        pump_until(|| script_result.borrow().is_some());
-        let value = script_result
-            .take()
-            .unwrap()
-            .expect("Read Twitch form geometry");
-        let page: serde_json::Value = serde_json::from_str(&value).unwrap();
-        if page["visible"] == true && page["viewport"].as_u64().unwrap_or_default() > 200 {
-            eprintln!("Twitch sign-in fields visible at normal viewport");
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(12),
-            "Login form missing: {page}"
-        );
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    // Exercise the same callback as Twitch without authorizing a real viewer account.
-    let redirect = format!(
-        "{}?error=access_denied&state={state}",
-        crate::services::REDIRECT
-    );
-    unsafe {
-        view.Navigate(&HSTRING::from(redirect)).unwrap();
-    }
-    pump_until(|| worker.is_finished());
-    assert!(worker
-        .join()
-        .unwrap()
-        .unwrap_err()
-        .to_string()
-        .contains("access_denied"));
-    drop(controller);
-    drop(view);
-    drop(account);
-    unsafe {
-        DestroyWindow(hwnd);
-    }
-}
-
-#[test]
 #[ignore = "requires the Windows WebView2 runtime and a fresh LOCALAPPDATA under target"]
 fn account_and_player_share_only_the_selected_profile() {
     use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -392,7 +252,7 @@ fn guest_viewer_opens_selected_twitch_channel() {
         result.replace(Some(r));
     })
     .unwrap();
-    pump_until(|| done.borrow().is_some() || viewer.retry_needed());
+    pump_until(|| done.borrow().is_some());
     done.take()
         .expect("WebView2 failed to load Twitch")
         .unwrap();
@@ -414,4 +274,349 @@ fn guest_viewer_opens_selected_twitch_channel() {
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
     }
+}
+
+#[test]
+#[ignore = "requires Telegram, WebView2 and a fresh test LOCALAPPDATA"]
+fn telegram_viewer_displays_public_posts_and_earlier_history() {
+    let hwnd = isolated_window();
+    let done = Rc::new(RefCell::new(None));
+    let result = done.clone();
+    let channel =
+        TelegramChannel::from_link(&Url::parse("https://t.me/telegram").unwrap()).unwrap();
+    let mut relay = None;
+    let proxy = crate::telegram::proxy::browser_proxy(
+        &std::env::var("STREAM_PLAYER_TEST_TELEGRAM_PROXY").unwrap_or_default(),
+        &mut relay,
+    )
+    .unwrap();
+    let viewer =
+        AccountView::open_telegram(hwnd as isize, &channel, false, proxy.as_deref(), move |r| {
+            result.replace(Some(r));
+        })
+        .unwrap();
+    pump_until(|| done.borrow().is_some());
+    done.take().unwrap().unwrap();
+    let view = unsafe {
+        viewer
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+    };
+    let first_post = || {
+        let first = Rc::new(RefCell::new(None));
+        let out = first.clone();
+        let callback =
+            webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+                out.replace(Some(status.map(|_| json)));
+                Ok(())
+            }));
+        unsafe {
+            view.ExecuteScript(w!(r#"Number(document.querySelector('[data-post^="telegram/"]')?.dataset.post.split('/')[1])"#),
+                &callback).unwrap();
+        }
+        pump_until(|| first.borrow().is_some());
+        let json = first.take().unwrap().unwrap();
+        json.parse::<u32>()
+            .expect("expected a public Telegram post")
+    };
+    let first = first_post();
+    let mut older = channel.page(false);
+    older
+        .query_pairs_mut()
+        .append_pair("before", &first.to_string());
+    unsafe { view.Navigate(&HSTRING::from(older.as_str())).unwrap() };
+    pump_until(|| done.borrow().is_some());
+    done.take().unwrap().unwrap();
+    assert!(first_post() < first);
+    drop(viewer);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "requires public network, WebView2 and a fresh test LOCALAPPDATA"]
+fn telegram_tab_automatically_opens_and_pages_without_settings() {
+    let hwnd = telegram_window();
+    check_public_feed(hwnd, "alesana69");
+    check_public_feed(hwnd, "korya_mc");
+    let cache = crate::app_data::directory().join("cache/telegram-v1/feed-korya_mc-0.json");
+    let saved = cache.metadata().unwrap().modified().unwrap();
+    check_public_feed(hwnd, "korya_mc");
+    assert_eq!(cache.metadata().unwrap().modified().unwrap(), saved);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+}
+
+fn telegram_window() -> windows_sys::Win32::Foundation::HWND {
+    let hwnd = isolated_window();
+    // Chromium defers rendering and lazy images in a hidden document.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            -12000,
+            -12000,
+            640,
+            480,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        );
+    }
+    hwnd
+}
+
+fn evaluate(view: &ICoreWebView2, js: &str) -> String {
+    let value = Rc::new(RefCell::new(None));
+    let out = value.clone();
+    let callback =
+        webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+            out.replace(Some(status.map(|_| json)));
+            Ok(())
+        }));
+    unsafe {
+        view.ExecuteScript(&HSTRING::from(js), &callback).unwrap();
+    }
+    pump_until(|| value.borrow().is_some());
+    value.take().unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "requires public Tor access, WebView2 and a fresh test LOCALAPPDATA"]
+fn telegram_web_sign_in_through_bundled_proxy() {
+    use crate::telegram::web_proxy::{Status, WebProxy};
+    let hwnd = telegram_window();
+    let proxy = WebProxy::start(None, Default::default()).unwrap();
+    let mut address = String::new();
+    pump_for(Duration::from_secs(290), || match proxy.status() {
+        Status::Connecting(_) => false,
+        Status::Failed => panic!("Telegram proxy failed"),
+        Status::Ready(s) => {
+            address = s;
+            true
+        }
+    });
+    assert!(address.starts_with("http://127.0.0.1:"));
+    let done = Rc::new(RefCell::new(None));
+    let out = done.clone();
+    let channel =
+        TelegramChannel::from_link(&Url::parse("https://t.me/korya_mc").unwrap()).unwrap();
+    let host =
+        AccountView::open_telegram(hwnd as isize, &channel, true, Some(&address), move |r| {
+            out.replace(Some(r));
+        })
+        .unwrap();
+    pump_for(Duration::from_secs(60), || done.borrow().is_some());
+    done.take().unwrap().unwrap();
+    let view = unsafe {
+        host.controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+    };
+    let start = Instant::now();
+    pump_for(Duration::from_secs(100), || {
+        let dom:serde_json::Value=serde_json::from_str(&evaluate(&view,"({ready: location.origin === 'https://web.telegram.org' && window.isSecureContext && Array.from(document.querySelectorAll('canvas, input[type=tel], .btn-primary, button')).some(e => e.getBoundingClientRect().width > 0), title:document.title, text: document.body.innerText.slice(0,160)})")).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(95),
+            "Login did not render: {dom}"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        dom["ready"] == true
+    });
+    drop(view);
+    drop(host);
+    drop(proxy);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "requires WebView2, the public Telegram emoji thumbnail and a fresh test LOCALAPPDATA"]
+fn public_reader_loads_emoji_and_links() {
+    let hwnd = telegram_window();
+    let channel =
+        TelegramChannel::from_link(&Url::parse("https://t.me/korya_mc").unwrap()).unwrap();
+    let done = Rc::new(RefCell::new(None));
+    let out = done.clone();
+    let host = AccountView::open_telegram_reader(
+        hwnd as isize,
+        &channel,
+        0,
+        Default::default(),
+        move |r| {
+            out.replace(Some(r));
+        },
+    )
+    .unwrap();
+    pump_until(|| done.borrow().is_some());
+    done.take().unwrap().unwrap();
+    let web = unsafe {
+        host.controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+    };
+    assert_eq!(
+        evaluate(
+            &web,
+            r#"(() => {
+        const src = fragment('<b>текст</b><br><a href="https://example.org/post">ссылка</a><a href="javascript:void(0)">x</a><tg-spoiler>скрыто</tg-spoiler><tg-emoji emoji-id="5354884805685184512">⭐</tg-emoji>');
+        const preview = document.createElement('article');
+        for (const node of src.childNodes) preview.append(richText(node));
+        preview.querySelector('img').loading = 'eager';
+        preview.id='emoji-test'; document.body.prepend(preview);
+        preview.querySelector('.spoiler').click();
+        return preview.querySelector('b').textContent === 'текст' && !!preview.querySelector('br')
+            && preview.querySelectorAll('a').length === 1 && preview.querySelector('a').href === 'https://example.org/post'
+            && preview.querySelector('.spoiler').getAttribute('aria-expanded') === 'true';
+    })()"#
+        ),
+        "true"
+    );
+    let start = Instant::now();
+    pump_for(Duration::from_secs(40), || {
+        let dom:serde_json::Value=serde_json::from_str(&evaluate(&web,"(()=>{const e=document.querySelector('#emoji-test img');return {ready:e.naturalWidth>0 && e.parentElement.classList.contains('loaded'), complete:e.complete, src:e.src}})()")).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(35),
+            "Emoji did not render: {dom}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        dom["ready"] == true
+    });
+    host.open_viewer_link("https://example.org/post", false);
+    assert!(host.take_reader_link().is_none());
+    let point: [f64;2] = serde_json::from_str(&evaluate(&web,
+        "(() => { const a=document.querySelector('#emoji-test a'); a.scrollIntoView(); const r=a.getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2] })()"
+    )).unwrap();
+    for event in ["mousePressed", "mouseReleased"] {
+        let done = Rc::new(Cell::new(false));
+        let signal = done.clone();
+        let callback = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+            move |status, _| {
+                status?;
+                signal.set(true);
+                Ok(())
+            },
+        ));
+        let params = serde_json::json!({"type":event,"x":point[0],"y":point[1],"button":"left","clickCount":1});
+        unsafe {
+            web.CallDevToolsProtocolMethod(
+                w!("Input.dispatchMouseEvent"),
+                &HSTRING::from(params.to_string()),
+                &callback,
+            )
+            .unwrap();
+        }
+        pump_until(|| done.get());
+    }
+    pump_until(
+        || matches!(&host.purpose, Purpose::TelegramReader(reader) if reader.link.borrow().is_some()),
+    );
+    assert_eq!(
+        host.take_reader_link().unwrap().as_str(),
+        "https://example.org/post"
+    );
+    drop(web);
+    drop(host);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+}
+
+fn check_public_feed(hwnd: windows_sys::Win32::Foundation::HWND, name: &str) {
+    let ctx = eframe::egui::Context::default();
+    let prefs = crate::preferences::Preferences::default();
+    let channel =
+        TelegramChannel::from_link(&Url::parse(&format!("https://t.me/{name}")).unwrap()).unwrap();
+    let mut tab = crate::app::TelegramHistory::default();
+    let mut relay = None;
+    tab.set_sources(vec![channel.clone()]);
+    let started = Instant::now();
+    pump_until(|| {
+        let mut visible = false;
+        let _ = ctx.run(Default::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                visible = tab.show(ui, hwnd as isize, &prefs, &mut relay).is_some();
+            });
+        });
+        if !visible && started.elapsed() > Duration::from_secs(25) {
+            let stage = tab.view.as_ref().map(|view| {
+                (
+                    matches!(view.purpose, Purpose::TelegramReader(_)),
+                    view.controller.borrow().is_some(),
+                    view.last_navigation.get(),
+                )
+            });
+            panic!("Telegram view did not finish navigation: {stage:?}");
+        }
+        visible
+    });
+    let host = tab.view.as_ref().unwrap();
+    let view = unsafe {
+        host.controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+    };
+    let script = |js: &str| evaluate(&view, js);
+    let first_id = || {
+        script(&format!(r#"Number(document.querySelector('[data-post^="{name}/"]')?.dataset.post.split('/')[1])"#))
+        .parse::<u32>().unwrap_or(0)
+    };
+    let wait_for_posts = |upper: u32| {
+        let start = Instant::now();
+        pump_for(Duration::from_secs(355), || {
+            host.update_reader().unwrap();
+            let id = first_id();
+            if (1..upper).contains(&id) {
+                return true;
+            }
+            if start.elapsed() >= Duration::from_secs(350) {
+                panic!(
+                    "Telegram feed did not display posts: {}",
+                    script("document.getElementById('status')?.textContent")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            false
+        });
+    };
+    wait_for_posts(u32::MAX);
+    assert_eq!(script("Boolean(document.querySelector('.day') && document.querySelector('article .author') && document.querySelector('article footer time'))"),"true");
+    eprintln!("Initial @{name} tab: {}", script("({source:document.querySelector('#source').textContent,posts:document.querySelectorAll('article').length,albums:document.querySelectorAll('.gallery > :nth-child(2)').length,reactions:document.querySelectorAll('.reactions span').length})"));
+    let first = first_id();
+    if matches!(host.purpose, Purpose::TelegramReader(_)) {
+        assert_eq!(
+            script("document.querySelector('#older').click(); true"),
+            "true"
+        );
+    } else {
+        let mut url = channel.page(false);
+        url.query_pairs_mut()
+            .append_pair("before", &first.to_string());
+        unsafe {
+            view.Navigate(&HSTRING::from(url.as_str())).unwrap();
+        }
+    }
+    wait_for_posts(first);
+    eprintln!(
+        "Loaded @{name} in the tab: {first}, then {} (reader={})",
+        first_id(),
+        matches!(host.purpose, Purpose::TelegramReader(_))
+    );
+    drop(view);
+    drop(tab);
 }

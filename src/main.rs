@@ -4,15 +4,16 @@ mod app;
 mod app_data;
 mod artwork;
 mod diagnostics;
-mod i18n;
 mod edge_login;
 mod embed_page;
+mod i18n;
 mod native;
 mod playback;
 mod player;
 mod preferences;
 mod services;
 mod stream;
+mod telegram;
 mod twitch_page;
 mod web_player;
 

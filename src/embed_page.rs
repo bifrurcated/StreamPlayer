@@ -40,10 +40,10 @@ impl EmbedPage {
                 local: None,
             });
         }
-        Self::loopback()
+        Self::loopback(None)
     }
 
-    fn loopback() -> Result<Self> {
+    pub(crate) fn loopback(reader_html: Option<String>) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context(crate::i18n::text(
             "Не удалось открыть локальную страницу WebView2",
         ))?;
@@ -135,7 +135,7 @@ impl EmbedPage {
                     let Ok(stream) = stream else {
                         break;
                     };
-                    let _ = serve(stream, &host, &base, &images);
+                    let _ = serve(stream, &host, &base, reader_html.as_deref(), &images);
                 }
             })?;
         Ok(Self {
@@ -168,6 +168,7 @@ fn serve(
     mut stream: TcpStream,
     host: &str,
     base: &str,
+    reader_html: Option<&str>,
     images: &mpsc::SyncSender<(TcpStream, String)>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -196,14 +197,25 @@ fn serve(
         }
     }
     drop(input);
+    let resource = if reader_html.is_some() {
+        "thumbnail?"
+    } else {
+        "emote?"
+    };
     if let Some(query) = path
         .strip_prefix(base)
-        .and_then(|resource| resource.strip_prefix("emote?"))
+        .and_then(|path| path.strip_prefix(resource))
     {
         if get && host_ok {
             let url = url::form_urlencoded::parse(query.as_bytes())
                 .find_map(|(key, value)| (key == "url").then(|| value.into_owned()));
-            if let Some(url) = url.filter(|url| EmoteCache::is_emote_url(url)) {
+            if let Some(url) = url.filter(|url| {
+                if reader_html.is_some() {
+                    crate::telegram::thumbnail_url(url)
+                } else {
+                    EmoteCache::is_emote_url(url)
+                }
+            }) {
                 return match images.try_send((stream, url)) {
                     Ok(()) => Ok(()),
                     Err(
@@ -221,9 +233,17 @@ fn serve(
         }
     }
     let (status, mime, body) = match (get && host_ok, path.strip_prefix(base)) {
-        (true, Some("" | "index.html")) => ("200 OK", "text/html; charset=utf-8", HTML),
-        (true, Some("bridge.js")) => ("200 OK", "text/javascript; charset=utf-8", SCRIPT),
-        (true, Some("chat-layout.js")) => ("200 OK", "text/javascript; charset=utf-8", CHAT_LAYOUT),
+        (true, Some("" | "index.html")) => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            reader_html.map(str::as_bytes).unwrap_or(HTML),
+        ),
+        (true, Some("bridge.js")) if reader_html.is_none() => {
+            ("200 OK", "text/javascript; charset=utf-8", SCRIPT)
+        }
+        (true, Some("chat-layout.js")) if reader_html.is_none() => {
+            ("200 OK", "text/javascript; charset=utf-8", CHAT_LAYOUT)
+        }
         _ => ("404 Not Found", "text/plain", &b""[..]),
     };
     respond(&mut stream, status, mime, body, "no-store")
@@ -259,7 +279,7 @@ mod tests {
     #[test]
     #[ignore = "downloads a public 7TV image via the local bridge"]
     fn loopback_loads_public_emote() {
-        let page = EmbedPage::loopback().unwrap();
+        let page = EmbedPage::loopback(None).unwrap();
         let mut url = Url::parse(page.url()).unwrap().join("emote").unwrap();
         url.query_pairs_mut().append_pair(
             "url",
@@ -287,7 +307,7 @@ mod tests {
 
     #[test]
     fn loopback_serves_only_the_container_for_its_own_origin() {
-        let page = EmbedPage::loopback().unwrap();
+        let page = EmbedPage::loopback(None).unwrap();
         let url = Url::parse(page.url()).unwrap();
         let address = (Ipv4Addr::LOCALHOST, url.port().unwrap());
         let request = |host: &str, path: &str| {

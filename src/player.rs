@@ -1,6 +1,7 @@
 mod video_processing;
 pub use video_processing::{RtxStatus, UpscaleAlgorithm, VideoProcessing};
 
+use crate::stream::LiveDelivery;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
@@ -466,7 +467,7 @@ impl Player {
         &mut self,
         reader: Box<dyn Read + Send>,
         cancel: Cancel,
-        low_latency: bool,
+        delivery: LiveDelivery,
     ) -> Result<()> {
         self.cancel_reader();
         self.feed_clock = Some(FeedClock::default());
@@ -484,10 +485,12 @@ impl Player {
                 },
             });
         self.cancel = Some(cancel);
-        let result = self.load(
-            &url,
-            if low_latency { "profile=low-latency,cache=no,demuxer-readahead-secs=0.1" } else { "cache=yes,cache-secs=3,demuxer-readahead-secs=3,cache-pause-initial=yes,cache-pause-wait=1" },
-        );
+        let options = match delivery {
+            LiveDelivery::LowLatency => "profile=low-latency,cache=no,demuxer-readahead-secs=0.1",
+            LiveDelivery::Stable => "cache=yes,cache-secs=3,demuxer-readahead-secs=3,cache-pause-initial=yes,cache-pause-wait=1",
+            LiveDelivery::Parallel => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=yes,cache-pause-wait=6",
+        };
+        let result = self.load(&url, options);
         if result.is_err() {
             self.cancel_reader();
         }
@@ -881,8 +884,13 @@ mod tests {
         assert!((player.number(c"volume").unwrap() - mpv_volume(300.)).abs() < 0.01);
         player.set_volume(50.0).unwrap();
         player.set_muted(true).unwrap();
+        let delivery = if low_latency {
+            LiveDelivery::LowLatency
+        } else {
+            LiveDelivery::Stable
+        };
         player
-            .play_stream(Box::new(Cursor::new(video)), Arc::new(|| {}), low_latency)
+            .play_stream(Box::new(Cursor::new(video)), Arc::new(|| {}), delivery)
             .unwrap();
         // The RTX case changes D3D11 adapters twice during playback. Give the
         // driver time to recreate its device before asserting the end of the clip.

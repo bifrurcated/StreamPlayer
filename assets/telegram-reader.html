@@ -1,0 +1,317 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' https://wsrv.nl https://telegram.org https://t.me https://*.telesco.pe https://*.telegram.org https://*.cdn-telegram.org https://*.telegram-cdn.org; media-src https://*.telesco.pe https://*.telegram.org https://*.cdn-telegram.org https://*.telegram-cdn.org; base-uri 'none'; form-action 'none'">
+<style>
+:root {color-scheme:dark;font:15px/1.44 system-ui,sans-serif;background:#171d20;color:#eef4f2}
+* {box-sizing:border-box}
+body {max-width:628px;margin:auto;padding:10px clamp(8px,3vw,20px) 24px}
+header {display:flex;align-items:center;flex-wrap:wrap;gap:8px;color:#c0cfcc;font-size:.85rem}
+header small {margin-inline-start:auto}
+button {font:inherit;border:1px solid #50625d;border-radius:8px;background:#2c3936;color:inherit;padding:6px 12px;cursor:pointer}
+button:focus-visible {outline:2px solid #91daca}
+.day {width:fit-content;margin:16px auto 10px;padding:3px 13px;border-radius:18px;background:#344540;color:#e4eee8;font-size:.8rem;font-weight:600}
+article {background:#f4f7f5;color:#1d2926;border-radius:15px;margin:7px 0;overflow:hidden;overflow-wrap:anywhere;color-scheme:light}
+.author {padding:8px 13px 5px;color:#176553;font-size:.9rem;font-weight:650}
+.gallery {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
+.gallery img,.gallery video {display:block;width:100%;height:100%;min-width:0;aspect-ratio:4/3;object-fit:cover;background:#dfe8e3}
+.gallery.odd > :first-child,.gallery > :only-child {grid-column:1/-1}
+.gallery > :only-child {max-height:65vh;object-fit:contain}
+.gallery audio {grid-column:1/-1;width:100%}
+.caption {margin:5px 13px 7px;white-space:pre-wrap;unicode-bidi:plaintext}
+footer {display:flex;gap:6px;align-items:end;flex-wrap:wrap;padding:4px 12px 9px;font-size:.78rem;color:#586765}
+.reactions {display:flex;flex-wrap:wrap;gap:4px}
+.reactions > span {padding:2px 7px;border-radius:12px;background:#deeee9;color:#235748}
+.inline-emoji {display:inline-grid;width:1.22em;height:1.22em;vertical-align:-.2em;place-items:center;line-height:1}
+.inline-emoji > * {grid-area:1/1}
+.inline-emoji img {width:100%;height:100%;object-fit:contain;visibility:hidden}
+.inline-emoji.loaded img {visibility:visible}
+.inline-emoji.loaded .glyph {visibility:hidden}
+article a {color:#0d6256;text-decoration:underline;text-underline-offset:.13em}
+article a:focus-visible,summary:focus-visible {outline:2px solid #176553}
+article blockquote {margin:5px 0;padding-inline-start:9px;border-inline-start:3px solid #8fb6ac}
+article pre {overflow-x:auto;white-space:pre-wrap}
+.spoiler {cursor:pointer;background:#42534f;color:transparent;border-radius:3px}
+.spoiler:not(.revealed) * {visibility:hidden}
+.spoiler.revealed {color:inherit;background:#dce6e1}
+.meta {display:inline-flex;gap:8px;align-items:center;margin-inline-start:auto;white-space:nowrap}
+.views::before {content:"";display:inline-block;width:10px;height:7px;margin-inline-end:4px;border:1px solid currentColor;border-radius:75% 20%;transform:rotate(35deg);background:radial-gradient(circle,currentColor 18%,transparent 24%)}
+</style></head><body>
+<header><button hidden id="older"></button><span role="status" id="status"></span><small id="source"></small></header>
+<main id="posts"></main>
+<script>
+"use strict";
+const cfg = __READER_SETTINGS__;
+document.documentElement.lang = cfg.lang;
+const list = document.getElementById("posts");
+const button = document.getElementById("older");
+const status = document.getElementById("status");
+const articles = new Map();
+const pages = new Map();
+const rootCursor = cfg.startCursor || 0;
+let before = rootCursor;
+let busy = true;
+let pendingCursor = rootCursor;
+let started = false;
+const days = new Intl.DateTimeFormat(cfg.lang,{year:"numeric",month:"long",day:"numeric"});
+const times = new Intl.DateTimeFormat(cfg.lang,{hour:"2-digit",minute:"2-digit"});
+
+function element(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text) node.textContent = text;
+  return node;
+}
+function safeMedia(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:" && !u.port && !u.username && !u.password &&
+        /\.(?:telesco\.pe|telegram\.org|cdn-telegram\.org|telegram-cdn\.org)$/.test(u.hostname)) return u.href;
+  } catch {}
+  return "";
+}
+function thumbnail(src,width=640) {
+  const url = new URL("https://wsrv.nl/");
+  url.search = new URLSearchParams({w:String(width),output:"webp",url:src});
+  const local = new URL("./thumbnail", location.href);
+  local.searchParams.set("url",url.href);
+  return local.href;
+}
+function emoji(node) {
+  const glyph = node.getAttribute("alt") || node.querySelector("img[alt]")?.alt || node.textContent.trim();
+  const id = node.getAttribute("emoji-id") || "";
+  const cdn = safeMedia(node.querySelector("[data-webp]")?.getAttribute("data-webp"));
+  const official = (node.getAttribute("style") || node.getAttribute("src") || "").match(/\/\/telegram\.org\/img\/emoji\/\d+\/[a-f0-9-]+\.png/i);
+  const src = cdn || (/^\d{1,20}$/.test(id) ? "https://t.me/i/emoji/"+id+".webp" : official && "https:"+official[0]);
+  if (!src) return document.createTextNode(glyph);
+  const wrap = element("span","inline-emoji");
+  const img = element("img");
+  wrap.setAttribute("role","img");
+  wrap.setAttribute("aria-label",glyph || cfg.picture);
+  img.alt = "";
+  img.loading = "lazy";
+  img.addEventListener("load",() => wrap.classList.add("loaded"));
+  img.addEventListener("error",() => {img.src=src;},{once:true});
+  img.src = thumbnail(src,48);
+  wrap.append(element("span","glyph",glyph),img);
+  return wrap;
+}
+function richText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.textContent);
+  const empty = document.createDocumentFragment();
+  if (node.nodeType !== Node.ELEMENT_NODE) return empty;
+  const tag = node.localName;
+  if (["script","style","iframe","template","object","svg","math","form"].includes(tag)) return empty;
+  if (tag === "tg-emoji" || tag === "img" || node.classList.contains("emoji")) return emoji(node);
+  if (tag === "br") return element("br");
+  let out = empty;
+  if (tag === "a") {
+    try {
+      const href = node.getAttribute("href");
+      const u = href && new URL(href,"https://t.me/");
+      if (u && ["http:","https:"].includes(u.protocol) && !u.username && !u.password && u.hostname !== "telegram-reader.invalid") {
+        out = element("a"); out.href = u.href; out.rel = "noreferrer noopener";
+      }
+    } catch {}
+  } else if (["b","strong","i","em","u","s","del","code","pre","blockquote"].includes(tag)) {
+    out = element(tag);
+  } else if (tag === "tg-spoiler" || node.matches(".tg-spoiler,.tgme_widget_message_spoiler")) {
+    out = element("span","spoiler"); out.tabIndex=0; out.setAttribute("role","button");
+    out.setAttribute("aria-expanded","false");
+    const reveal=() => out.setAttribute("aria-expanded",String(out.classList.toggle("revealed")));
+    out.onclick=reveal;
+    out.onkeydown=e => {if (e.key === "Enter" || e.key === " ") {e.preventDefault();reveal();}};
+  }
+  for (const child of node.childNodes) out.append(richText(child));
+  return out;
+}
+function fragment(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  return template.content;
+}
+function gallery(post) {
+  const grid = element("div","gallery");
+  const seen = new Set();
+  for (const node of post.querySelectorAll(".tgme_widget_message_photo_wrap, video, audio, .tgme_widget_message_sticker")) {
+    const styles = node.getAttribute("style") || "";
+    const urls = styles.match(/https:\/\/[a-z0-9.-]+\/[^'"\s()<>]+/gi) || [];
+    const src = [node.getAttribute("src"),node.querySelector("source")?.getAttribute("src"),...urls]
+      .map(safeMedia).find(Boolean);
+    if (!src || seen.has(src)) continue;
+    seen.add(src);
+    const tag = node.tagName.toLowerCase();
+    const el = element(tag === "video" || tag === "audio" ? tag : "img");
+    if (el.tagName === "IMG") {
+      el.loading = "lazy";
+      el.alt = cfg.picture;
+      el.src = thumbnail(src);
+      el.addEventListener("error",() => { el.src = src; },{once:true});
+    } else {
+      el.controls = true;
+      el.preload = "none";
+      el.src = src;
+    }
+    grid.append(el);
+  }
+  grid.classList.toggle("odd",grid.childElementCount % 2 === 1);
+  return grid;
+}
+function readPost(post,cursor) {
+  // Rebuild captions and media from the inert document.
+  const date = post.querySelector(".tgme_widget_message_date");
+  let url;
+  try { url = new URL(date.getAttribute("href")); } catch { return; }
+  const path = url.pathname.split("/");
+  const id = Number(path[2]);
+  if (url.origin !== "https://t.me" || path.length !== 3 || path[1].toLowerCase() !== cfg.channel ||
+      !Number.isSafeInteger(id) || id <= 0 || (cursor && id >= cursor)) return;
+  const article = element("article");
+  article.dataset.post = cfg.channel + "/" + id;
+  const name = post.querySelector(".tgme_widget_message_owner_name")?.textContent.trim();
+  article.append(element("div","author",name || "@" + cfg.channel));
+  const grid = gallery(post);
+  if (grid.childElementCount) article.append(grid);
+  for (const node of post.querySelectorAll(".js-message_text, .tgme_widget_message_document_title, .tgme_widget_message_poll_question, .tgme_widget_message_poll_option_text, .message_media_not_supported")) {
+    if (node.parentElement?.closest(".js-message_text")) continue;
+    const body = element("div","caption");
+    body.dir="auto";
+    body.append(richText(node));
+    if (body.textContent.trim() || body.querySelector("img")) article.append(body);
+  }
+  const footer = element("footer");
+  const reactions = element("div","reactions");
+  for (const node of post.querySelectorAll(".tgme_reaction")) {
+    const pill=element("span");
+    if (node.classList.contains("tgme_reaction_paid")) pill.append("⭐ ");
+    pill.append(richText(node));
+    if (pill.textContent.trim() || pill.querySelector("img")) reactions.append(pill);
+  }
+  if (reactions.childElementCount) footer.append(reactions);
+  const meta = element("div","meta");
+  const views = post.querySelector(".tgme_widget_message_views")?.textContent.trim();
+  if (views) meta.append(element("span","views",views));
+  const iso = date.querySelector("time")?.getAttribute("datetime");
+  const stamp = new Date(iso || "");
+  if (Number.isFinite(stamp.getTime())) {
+    article.dataset.day = days.format(stamp);
+    const time = element("time","",times.format(stamp));
+    time.dateTime = iso;
+    time.title = stamp.toLocaleString(cfg.lang);
+    meta.append(time);
+  } else { meta.append(element("span","","#" + id)); }
+  footer.append(meta);
+  article.append(footer);
+  return {id,article};
+}
+
+function placePosts(posts) {
+  const visible = Array.from(list.querySelectorAll("article")).find(n => n.getBoundingClientRect().bottom > 0);
+  const top = visible?.getBoundingClientRect().top;
+  const atBottom = window.innerHeight + scrollY >= document.documentElement.scrollHeight - 5;
+  for (const {id,article} of posts) {
+    const previous = articles.get(id);
+    if (previous) previous.replaceWith(article);
+    articles.set(id,article);
+  }
+  // Insert missing articles and day separators without detaching playing videos in other pages.
+  let ptr = list.firstElementChild;
+  let lastDay = "";
+  const ids = [...articles.keys()].sort((a,b) => a-b);
+  for (const id of ids) {
+    const article = articles.get(id);
+    const day = article.dataset.day || "";
+    if (day && day !== lastDay) {
+      if (ptr?.classList.contains("day") && ptr.textContent === day) ptr = ptr.nextElementSibling;
+      else list.insertBefore(element("div","day",day),ptr);
+    }
+    lastDay = day;
+    while (ptr?.classList.contains("day")) {
+      const obsolete = ptr;
+      ptr = ptr.nextElementSibling;
+      obsolete.remove();
+    }
+    if (ptr === article) ptr = ptr.nextElementSibling;
+    else list.insertBefore(article,ptr);
+  }
+  while (ptr) {
+    const unused = ptr;
+    ptr = ptr.nextElementSibling;
+    unused.remove();
+  }
+  if (!visible || (atBottom && posts.some(p => p.id === ids.at(-1)))) window.scrollTo(0,document.body.scrollHeight);
+  else {
+    const anchor = articles.get(Number(visible.dataset.post.split("/")[1]));
+    if (anchor) window.scrollBy(0,anchor.getBoundingClientRect().top-top);
+  }
+}
+function loadPage() {
+  if (busy || (started && !before)) return;
+  busy = true;
+  pendingCursor = before;
+  button.disabled = true;
+  status.textContent = cfg.loading;
+  location.assign("https://telegram-reader.invalid/history/" + before);
+}
+window.renderTelegramPage = data => {
+  if (data.keep) return;
+  const cursor = Number(data.cursor || 0);
+  const requested = cursor === pendingCursor;
+  try {
+    if ("error" in data) throw new Error(data.error);
+    let nodes, next;
+    if (typeof data.document === "string") {
+      const root = fragment(data.document);
+      nodes = Array.from(root.querySelectorAll(".tgme_widget_message_bubble"));
+      next = Number(root.querySelector(".js-messages_more[data-before]")?.dataset.before);
+    } else {
+      nodes = (data.posts || []).filter(p => typeof p === "string").map(fragment);
+      next = Number(data.before);
+    }
+    const posts = nodes.map(node => readPost(node,cursor)).filter(Boolean);
+    if (!posts.length) throw new Error("");
+    pages.set(cursor,{ids:posts.map(p => p.id),next:Number.isSafeInteger(next) && next > 0 && (!cursor || next < cursor) ? next : 0});
+    // Follow the current pagination links, including when a refreshed first page has a new boundary.
+    const active = new Set();
+    const connected = new Set([rootCursor]);
+    let page = pages.get(rootCursor);
+    while (page) {
+      for (const id of page.ids) active.add(id);
+      before = page.next;
+      page = before ? pages.get(before) : null;
+      if (page) connected.add(before);
+    }
+    for (const key of pages.keys()) if (!connected.has(key)) pages.delete(key);
+    for (const [id,article] of articles) {
+      if (!active.has(id)) { article.remove(); articles.delete(id); }
+    }
+    const stamp = Number(data.fetchedAt);
+    if (cursor === rootCursor) document.getElementById("source").textContent = data.source +
+      (stamp > 0 ? " · " + new Date(stamp*1000).toLocaleString(cfg.lang) : "");
+    started = true;
+    if (requested) status.textContent = "";
+    button.hidden = !before;
+    button.textContent = cfg.more;
+    placePosts(posts.filter(p => active.has(p.id)));
+  } catch (err) {
+    if (requested && cursor === before) {
+      status.textContent = data.unavailable ? cfg.unavailable :
+        cfg.failed + (err.message.startsWith("HTTP ") ? " (" + err.message + ")" : "");
+      button.textContent = cfg.retry;
+      button.hidden = false;
+    }
+  } finally {
+    if (requested) { pendingCursor = null; busy = false; button.disabled = false; }
+  }
+};
+button.onclick = loadPage;
+window.addEventListener("wheel",e => {
+  if (e.deltaY < 0 && scrollY < 60 && articles.size && button.textContent === cfg.more) loadPage();
+},{passive:true});
+let lastTop = 0;
+window.addEventListener("scroll",() => {
+  if (scrollY < lastTop && scrollY < 60 && articles.size && button.textContent === cfg.more) loadPage();
+  lastTop = scrollY;
+},{passive:true});
+status.textContent = cfg.loading;
+</script></body></html>

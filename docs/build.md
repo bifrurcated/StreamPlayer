@@ -44,10 +44,11 @@ cargo test --release --locked
 
 ## Портативный ZIP
 
-Для портативного ZIP поместите две библиотеки в папку `dist/hls-runtime`.
+Для портативного ZIP нужны следующие файлы в папке `dist/hls-runtime`.
 
 - `libmpv-2.dll` находится в корне архива `mpv-dev-x86_64-20261111-git-bcde6b93cc.7z`. [Сборка mpv от shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111)
 - `vulkan-1.dll` находится в папке `x64` внутри `VulkanRT-X64-1.4.357.0-Components.zip`. [Vulkan Runtime 1.4.357.0 от LunarG](https://vulkan.lunarg.com/sdk/home)
+- В `telegram-runtime` входят `tor.exe`, `lyrebird.exe` и их лицензии. Для локального запуска из Cargo скопируйте эту папку рядом с `stream-player.exe`. [Tor Expert Bundle 16.0.3](https://dist.torproject.org/torbrowser/16.0.3/)
 
 В PowerShell 7.3 или новее команда `.\packaging\fetch-runtime.ps1 -Destination dist/hls-runtime` загружает эти архивы и проверяет их SHA-256. Упаковщик проверяет хеши обеих DLL и добавляет загрузчик WebView2 из зависимости, закреплённой в `Cargo.lock`. Можно передать другую папку через `-HlsRuntimeDirectory`. Если `dist/hls-runtime` отсутствует, упаковщик ищет DLL в последней распакованной сборке в `dist`.
 
@@ -70,3 +71,5 @@ cargo test --release --locked
 ## Настройка OAuth
 
 Для собственной регистрации приложения в Twitch выберите тип **Public** и укажите адрес возврата `http://localhost:17563/oauth/callback`. Публичный Client ID задаётся при сборке через `TWITCH_CLIENT_ID` или в файле `twitch-client-id.txt` рядом с EXE. [Консоль Twitch](https://dev.twitch.tv/console/apps)
+
+Stream Player открывает страницу Twitch в окне WebView2 с отдельным профилем. Приложение перехватывает переход на зарегистрированный адрес возврата внутри окна, проверяет параметр `state` и обменивает код на токены с PKCE. Локальный HTTP-сервер для входа не требуется. После подтверждения аккаунта тот же профиль используется плеером, чатом и страницами Twitch. [Документация Twitch](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#pkce-enhanced-authorization-code-grant-flow)

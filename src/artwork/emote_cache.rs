@@ -92,7 +92,7 @@ impl EmoteCache {
     }
 
     fn path(&self, address: &str) -> Option<PathBuf> {
-        if !Self::is_emote_url(address) {
+        if !Self::is_emote_url(address) && !crate::telegram::thumbnail_url(address) {
             return None;
         }
         let root = self.root.as_ref()?;
@@ -107,7 +107,7 @@ impl EmoteCache {
         fetch: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<(&'static str, Vec<u8>)> {
         anyhow::ensure!(
-            Self::is_emote_url(url),
+            Self::is_emote_url(url) || crate::telegram::thumbnail_url(url),
             "{}",
             crate::i18n::text("Недопустимый адрес смайлика")
         );

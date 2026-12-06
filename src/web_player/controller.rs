@@ -1,5 +1,8 @@
 use super::*;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use webview2_com::{
     CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, Microsoft::Web::WebView2::Win32::*,
@@ -56,7 +59,7 @@ mod login_tests {
     use super::twitch_login_link;
 
     #[test]
-    fn only_twitch_sign_in_pages_open_the_shared_account_view() {
+    fn only_twitch_sign_in_links_trigger_the_account_action() {
         assert!(twitch_login_link(
             "https://www.twitch.tv/login?redirect=%2Fgrimmi"
         ));
@@ -72,7 +75,7 @@ mod login_tests {
     }
 }
 
-fn profile_folder(slot: Option<AccountProfile>) -> Result<PathBuf> {
+pub(super) fn profile_folder(slot: Option<AccountProfile>) -> Result<PathBuf> {
     let directory = match slot {
         Some(AccountProfile::Edge(edge)) => return edge.path(),
         None => "WebGuest",
@@ -80,32 +83,52 @@ fn profile_folder(slot: Option<AccountProfile>) -> Result<PathBuf> {
         Some(AccountProfile::B) => "WebAccountB",
     };
     Ok(crate::app_data::local()
-        .context(crate::i18n::text("Не найден профиль Windows"))?.join(directory))
+        .context(crate::i18n::text("Не найден профиль Windows"))?
+        .join(directory))
 }
 
-pub(super) fn check_profile(
+pub(crate) fn check_profile(
     env: &ICoreWebView2Environment,
     slot: Option<AccountProfile>,
 ) -> Result<()> {
+    check_profile_folder(env, &profile_folder(slot)?)
+}
+
+pub(super) fn check_profile_folder(env: &ICoreWebView2Environment, expected: &Path) -> Result<()> {
     let mut actual = PWSTR::null();
     unsafe {
         env.cast::<ICoreWebView2Environment7>()?
             .UserDataFolder(&mut actual)?;
     }
     let actual = CoTaskMemPWSTR::from(actual).to_string();
-    ensure!(fs::canonicalize(actual)? == fs::canonicalize(profile_folder(slot)?)?,
+    ensure!(fs::canonicalize(actual)? == fs::canonicalize(expected)?,
         "{}", crate::i18n::text("WebView2 использует переопределённую папку данных. Для входа нужен отдельный профиль Stream Player"));
     Ok(())
 }
 
-pub(super) fn create_environment(
+pub(crate) fn create_environment(
     slot: Option<AccountProfile>,
     callback: &ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
 ) -> Result<()> {
-    let profile = profile_folder(slot)?;
-    fs::create_dir_all(&profile)
+    create_environment_at(&profile_folder(slot)?, None, callback)
+}
+
+pub(super) fn create_environment_at(
+    profile: &Path,
+    proxy: Option<&str>,
+    callback: &ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+) -> Result<()> {
+    fs::create_dir_all(profile)
         .context(crate::i18n::text("Не удалось создать профиль WebView2"))?;
-    unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &HSTRING::from(profile.as_os_str()), None, callback) }
+    let options: Option<ICoreWebView2EnvironmentOptions> = proxy.map(|proxy| {
+        let options = webview2_com::CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            options
+                .set_additional_browser_arguments(format!("--proxy-server={proxy} --disable-quic"));
+        }
+        options.into()
+    });
+    unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &HSTRING::from(profile.as_os_str()), options.as_ref(), callback) }
             .context(crate::i18n::text("Не удалось запустить Microsoft Edge WebView2. Проверьте установку WebView2 Evergreen Runtime"))
 }
 

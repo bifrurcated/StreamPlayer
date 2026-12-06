@@ -11,7 +11,7 @@
 
 ## Microsoft Store
 
-Создайте продукт типа **MSIX or PWA app**, проверьте доступность имени **Stream Player** и зарезервируйте его. В **Product identity** нужны `Package/Identity/Name`, `Package/Identity/Publisher` и `Package/Properties/PublisherDisplayName`. Эти значения публичны. [Регистрация имени](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/reserve-your-apps-name)
+Для продукта типа **MSIX or PWA app** зарезервировано имя **TW Stream Player**. В **Product identity** нужны `Package/Identity/Name`, `Package/Identity/Publisher` и `Package/Properties/PublisherDisplayName`. Эти значения публичны. [Регистрация имени](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/reserve-your-apps-name)
 
 Вариант для GitHub Actions использует переменные репозитория `STORE_IDENTITY_NAME`, `STORE_PUBLISHER` и `STORE_PUBLISHER_DISPLAY_NAME`. Заполните их значениями из Partner Center и запустите **Windows** с версией MSIX. У версии четыре числа, первое положительное, последнее равно нулю. Для каждого обновления увеличивайте версию. [Версии пакетов](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/package-version-numbering?pivots=store-installer-msix)
 
@@ -28,7 +28,7 @@ $zip = Get-Item (Read-Host 'Путь к портативному ZIP')
 
 ## Карточка приложения
 
-**Название** — Stream Player. **Языки интерфейса** перечислены в [руководстве пользователя](user-guide.md#язык-интерфейса). **Краткое описание** — «Плеер для просмотра трансляций Twitch и общения в чате на ПК с Windows».
+**Название** — TW Stream Player. **Языки интерфейса** перечислены в [руководстве пользователя](user-guide.md#язык-интерфейса). **Краткое описание** — «Плеер для просмотра трансляций Twitch и общения в чате на ПК с Windows».
 
 **Описание** — «Смотрите прямые эфиры и записи Twitch, открывайте чат и находите каналы по названию. Видео воспроизводится в официальном плеере Twitch. Войти в Twitch можно из настроек приложения».
 

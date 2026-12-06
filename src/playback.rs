@@ -1,7 +1,7 @@
 use crate::{
     player::{Player, PlayerEvent as MpvEvent, RtxStatus},
     preferences::HlsSettings,
-    stream::{self, Feed, HlsClient, LiveSession, LocalClip, Variant},
+    stream::{self, Feed, HlsClient, LiveDelivery, LiveSession, LocalClip, Variant},
     web_player::{PlaybackState, PlayerEvent, Quality},
 };
 use anyhow::{Context, Result};
@@ -107,6 +107,7 @@ struct NativeState {
     variants: Vec<Variant>,
     resolving: Option<mpsc::Receiver<Result<Vec<Variant>>>>,
     automatic_quality: bool,
+    auto_bandwidth: Option<AutoBandwidth>,
     notify_refresh: bool,
     next_refresh: Instant,
     start: f64,
@@ -114,6 +115,12 @@ struct NativeState {
     minimize_pause: bool,
     state: PlaybackState,
     changed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AutoBandwidth {
+    limit: u64,
+    next_upgrade: Instant,
 }
 
 impl NativeState {
@@ -132,12 +139,22 @@ impl NativeState {
         self.replay_start = None;
         self.sync_pause()
     }
+    fn live_delivery(&self) -> LiveDelivery {
+        if self.auto_bandwidth.is_some() && !self.audio_only {
+            LiveDelivery::Parallel
+        } else if self.options.low_latency {
+            LiveDelivery::LowLatency
+        } else {
+            LiveDelivery::Stable
+        }
+    }
+
     fn feed(&mut self, feed: Feed) -> Result<()> {
         let flag = feed.cancel_handle();
         self.player.play_stream(
             Box::new(feed),
             Arc::new(move || flag.store(true, Ordering::Release)),
-            self.options.low_latency,
+            self.live_delivery(),
         )?;
         self.state.playing = false;
         Ok(())
@@ -151,7 +168,7 @@ impl NativeState {
                 channel.clone(),
                 v,
                 self.archive_live,
-                self.options.low_latency,
+                self.live_delivery(),
             )?;
             self.feed(feed)?;
             self.live = Some(session);
@@ -180,6 +197,9 @@ impl NativeState {
             if let Some(index) = found.iter().position(|v| v.audio_only) {
                 return index;
             }
+        }
+        if let Some(adaptive) = self.auto_bandwidth.filter(|_| self.automatic_quality) {
+            return quality_within_bandwidth(found, self.options.codec.as_deref(), adaptive.limit);
         }
         rendition_after_refresh(
             found,
@@ -229,6 +249,75 @@ impl NativeState {
         Ok(())
     }
 
+    fn adapt_live_quality(&mut self) -> Result<()> {
+        if !self.automatic_quality
+            || self.audio_only
+            || self.replay_start.is_some()
+            || self.state.paused
+        {
+            return Ok(());
+        }
+        let Some(current) = self.variants.iter().find(|v| v.key() == self.state.quality) else {
+            return Ok(());
+        };
+        let Some(live) = self.live.as_ref() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let slower = live.take_slow_bandwidth();
+        let limit = if let Some(measured) = slower {
+            // The first sample came from a single request. More than one
+            // completed segment can download in parallel after this switch.
+            let bandwidth = if self.auto_bandwidth.is_none() {
+                if measured == 0 {
+                    1_000_000
+                } else {
+                    measured.saturating_mul(stream::PARALLEL_SEGMENTS as u64)
+                }
+            } else {
+                measured
+            };
+            [
+                self.auto_bandwidth.map(|adaptive| adaptive.limit),
+                current.bandwidth.checked_sub(1),
+            ]
+            .into_iter()
+            .flatten()
+            .fold(bandwidth, u64::min)
+        } else if self
+            .auto_bandwidth
+            .is_some_and(|adaptive| now >= adaptive.next_upgrade)
+        {
+            let Some(bandwidth) = live.sustained_bandwidth() else {
+                return Ok(());
+            };
+            bandwidth
+        } else {
+            return Ok(());
+        };
+        let next = quality_within_bandwidth(&self.variants, self.options.codec.as_deref(), limit);
+        if slower.is_none() && self.variants[next].height <= current.height {
+            return Ok(());
+        }
+        // Retain the current limit across manifest refreshes and give the
+        // buffer time to settle before testing a higher quality again.
+        let old_limit = self.auto_bandwidth.replace(AutoBandwidth {
+            limit,
+            next_upgrade: now + Duration::from_secs(40),
+        });
+        if old_limit.is_none() || !same_rendition(current, &self.variants[next]) {
+            crate::diagnostics::log(serde_json::json!({
+                "event":"hls-auto-bandwidth", "limit":limit,
+                "from":current.key(), "to":self.variants[next].key(),
+            }));
+            if let Err(error) = self.load(next, 0.) {
+                self.auto_bandwidth = old_limit;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn poll(&mut self, out: &mut Vec<PlayerEvent>) -> Result<()> {
         if let Some(rx) = &self.resolving {
             let result = match rx.try_recv() {
@@ -256,6 +345,7 @@ impl NativeState {
                 }
             }
         }
+        self.adapt_live_quality()?;
         if let Some(feed) = self
             .live
             .as_ref()
@@ -329,6 +419,7 @@ impl HlsPlayer {
                 variants: vec![],
                 resolving: None,
                 automatic_quality: true,
+                auto_bandwidth: None,
                 notify_refresh: false,
                 next_refresh: Instant::now(),
                 start: 0.,
@@ -355,6 +446,7 @@ impl HlsPlayer {
         s.user_paused = false;
         s.sync_pause()?;
         s.automatic_quality = true;
+        s.auto_bandwidth = None;
         s.notify_refresh = false;
         s.resolving = Some(self.resolve(key, live.then_some(&s.live_client)));
         Ok(())
@@ -394,14 +486,23 @@ impl Playback for HlsPlayer {
         if options.proxy != old.proxy || options.proxy_for_source != old.proxy_for_source {
             next_live_client = Some(stream::live_client(options)?);
         }
+        let auto_bandwidth = s.auto_bandwidth.filter(|_| next_live_client.is_none());
         let current = s.variants.iter().position(|v| v.key() == s.state.quality);
         let next = if s.audio_only {
             current
         } else if options.codec != old.codec {
-            let height = current
-                .filter(|_| !s.automatic_quality)
-                .map(|i| s.variants[i].height);
-            choose_codec(&s.variants, options.codec.as_deref(), height).or(current)
+            if let Some(adaptive) = auto_bandwidth.filter(|_| s.automatic_quality) {
+                Some(quality_within_bandwidth(
+                    &s.variants,
+                    options.codec.as_deref(),
+                    adaptive.limit,
+                ))
+            } else {
+                let height = current
+                    .filter(|_| !s.automatic_quality)
+                    .map(|i| s.variants[i].height);
+                choose_codec(&s.variants, options.codec.as_deref(), height).or(current)
+            }
         } else {
             current
         };
@@ -445,6 +546,7 @@ impl Playback for HlsPlayer {
         if let Some(client) = next_live_client {
             s.live_client = client;
         }
+        s.auto_bandwidth = auto_bandwidth;
         Ok(())
     }
     fn open_channel(&self, channel: &str) -> Result<()> {
@@ -497,9 +599,13 @@ impl Playback for HlsPlayer {
             drop(s);
             return self.set_audio_only(true);
         }
-        if s.variants[i].key() != s.state.quality {
+        let old_limit = s.auto_bandwidth.take();
+        if old_limit.is_some() || s.variants[i].key() != s.state.quality {
             let start = s.player.position().unwrap_or(s.start);
-            s.load(i, start)?;
+            if let Err(error) = s.load(i, start) {
+                s.auto_bandwidth = old_limit;
+                return Err(error);
+            }
         }
         s.automatic_quality = auto;
         Ok(())
@@ -653,6 +759,26 @@ fn choose_codec(
         .map(|(i, _)| i)
 }
 
+fn quality_within_bandwidth(variants: &[Variant], codec: Option<&str>, limit: u64) -> usize {
+    let video = variants.iter().enumerate().filter(|(_, v)| !v.audio_only);
+    let mut fits = video
+        .clone()
+        .filter(|(_, v)| v.bandwidth != 0 && v.bandwidth <= limit);
+    fits.clone()
+        .find(|(_, v)| codec.is_none_or(|codec| v.codec == codec))
+        .or_else(|| fits.next())
+        .or_else(|| {
+            video.rev().min_by_key(|(_, v)| {
+                if v.bandwidth == 0 {
+                    u64::MAX
+                } else {
+                    v.bandwidth
+                }
+            })
+        })
+        .map_or(0, |(index, _)| index)
+}
+
 fn same_rendition(a: &Variant, b: &Variant) -> bool {
     a.key() == b.key() && a.id == b.id && a.height == b.height && a.codec == b.codec
 }
@@ -714,6 +840,34 @@ mod tests {
             rendition_after_refresh(&variants, None, true, Some("AV1")),
             0
         );
+    }
+
+    #[test]
+    fn auto_picks_the_best_video_that_fits_and_uses_the_smallest_video_as_a_floor() {
+        let mut variants = [
+            rendition(1080, "H.264"),
+            rendition(720, "HEVC"),
+            rendition(360, "H.264"),
+            rendition(160, "H.264"),
+            rendition(0, ""),
+        ];
+        for (variant, bitrate) in variants
+            .iter_mut()
+            .zip([8_000_000, 2_000_000, 800_000, 240_000, 96_000])
+        {
+            variant.bandwidth = bitrate;
+        }
+        variants[4].audio_only = true;
+        assert_eq!(quality_within_bandwidth(&variants, None, 3_000_000), 1);
+        assert_eq!(
+            quality_within_bandwidth(&variants, Some("H.264"), 3_000_000),
+            2
+        );
+        assert_eq!(
+            quality_within_bandwidth(&variants, Some("HEVC"), 400_000),
+            3
+        );
+        assert_eq!(quality_within_bandwidth(&variants, None, 120_000), 3);
     }
 
     #[test]

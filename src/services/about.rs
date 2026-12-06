@@ -16,6 +16,10 @@ const PANELS: &str = r#"query ChannelInfoPanels($login:String!) {
   }
 }"#;
 
+const GOALS: &str = r#"query StreamPlayerActiveGoals($login:String!) {
+  user(login:$login) { channel { goals { edges { node { state description } } } } }
+}"#;
+
 const SOCIAL_LINKS: &str = r#"query AboutSocialLinks($login:String!) {
   user(login:$login) {
     id
@@ -42,9 +46,26 @@ pub(crate) struct InfoPanel {
 #[derive(Debug)]
 pub(crate) struct ChannelPanels {
     pub description: Option<String>,
+    pub goals: Vec<String>,
     pub cards: Vec<InfoPanel>,
     pub extension_count: usize,
     pub extensions: Vec<String>,
+}
+
+fn active_goals(value: &serde_json::Value) -> Vec<String> {
+    value["data"]["user"]["channel"]["goals"]["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|edge| &edge["node"])
+        .filter(|goal| goal["state"].as_str() == Some("ACTIVE"))
+        .filter_map(|goal| {
+            goal["description"]
+                .as_str()
+                .filter(|description| !description.trim().is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn extension_names(response: &serde_json::Value) -> Vec<String> {
@@ -81,7 +102,12 @@ struct PanelRecord {
 }
 
 pub(crate) fn web_url(text: &str) -> Option<Url> {
-    let url = if text.starts_with("www.") {
+    let bare_telegram = text.split_once('/').is_some_and(|(host, _)| {
+        ["t.me", "telegram.me", "telegram.dog"]
+            .iter()
+            .any(|name| host.eq_ignore_ascii_case(name))
+    });
+    let url = if text.starts_with("www.") || bare_telegram {
         Url::parse(&format!("https://{text}"))
     } else {
         Url::parse(text)
@@ -174,8 +200,14 @@ impl Services {
         } else {
             vec![]
         };
+        let goals = self
+            .twitch_graphql(GOALS, json!({"login": login}))
+            .ok()
+            .map(|value| active_goals(&value))
+            .unwrap_or_default();
         Ok(ChannelPanels {
             description: user["description"].as_str().map(str::to_owned),
+            goals,
             cards,
             extension_count,
             extensions,

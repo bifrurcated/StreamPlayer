@@ -255,7 +255,8 @@ impl Desk {
             })
             .inner;
         if search {
-            self.open_catalog_search(self.browse.catalog_input.clone());
+            let query = std::mem::take(&mut self.browse.catalog_input);
+            self.open_catalog_search(&query);
             return;
         }
         ui.add_space(14.);
@@ -360,11 +361,11 @@ impl Desk {
             .show(ui, |ui| {
                 if kind == FeedKind::Category {
                     let origin = self.browse.category_origin;
-                    let back = if origin == Page::Categories {
-                        crate::i18n::text("‹  К категориям")
-                    } else {
-                        crate::i18n::text("‹  К результатам поиска")
-                    };
+                    let back = crate::i18n::text(match origin {
+                        Page::Watch => "‹  К просмотру",
+                        Page::Categories => "‹  К категориям",
+                        _ => "‹  К результатам поиска",
+                    });
                     if ui.link(back).clicked() {
                         self.page = origin;
                         return;

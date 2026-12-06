@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::{web_url, InfoPanel, ProfileLink};
+use crate::telegram::TelegramChannel;
 use pulldown_cmark::{Event as Markdown, Parser, Tag, TagEnd};
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
@@ -101,6 +102,107 @@ fn markdown_parts(markdown: &str) -> Vec<Part> {
         parts.pop();
     }
     parts
+}
+
+fn telegram_sources(
+    social: &[ProfileLink],
+    bio: &str,
+    panels: Option<&crate::services::ChannelPanels>,
+) -> Vec<TelegramChannel> {
+    fn links_in(text: &str) -> impl Iterator<Item = Url> {
+        markdown_parts(text)
+            .into_iter()
+            .filter_map(|part| match part {
+                Part::Link(_, url) => Some(url),
+                _ => None,
+            })
+    }
+    let mut sources = Vec::new();
+    let mut add = |url: &Url| {
+        if let Some(channel) = TelegramChannel::from_link(url) {
+            if !sources.contains(&channel) {
+                sources.push(channel);
+            }
+        }
+    };
+    for link in social {
+        add(&link.url);
+    }
+    let description = panels.and_then(|p| p.description.as_deref()).unwrap_or("");
+    for url in links_in(bio) {
+        add(&url);
+    }
+    if description != bio {
+        for url in links_in(description) {
+            add(&url);
+        }
+    }
+    if let Some(panels) = panels {
+        for card in &panels.cards {
+            if let Some(url) = &card.link {
+                add(url);
+            }
+            for url in links_in(&card.description) {
+                add(&url);
+            }
+        }
+    }
+    sources
+}
+
+#[cfg(test)]
+#[test]
+fn telegram_sources_include_social_bio_and_panel_links_once_in_order() {
+    let social = [ProfileLink {
+        label: "News".into(),
+        service: "other".into(),
+        url: web_url("https://t.me/NewsRoom").unwrap(),
+    }];
+    let panels = crate::services::ChannelPanels {
+        description: Some("t.me/CommunityChat".into()),
+        cards: vec![InfoPanel {
+            title: String::new(),
+            description: "[Чат](t.me/communitychat) и [Новости](https://telegram.me/newsroom/8). Другой канал: t.me/extra_feed".into(),
+            link: web_url("https://t.me/from_banner"),
+            image: None,
+            alt: String::new(),
+        }],
+        goals: vec![],
+        extensions: vec![],
+        extension_count: 0,
+    };
+    let sources = telegram_sources(&social, "Блог (t.me/MyBlog).", Some(&panels));
+    assert_eq!(
+        sources
+            .iter()
+            .map(TelegramChannel::username)
+            .collect::<Vec<_>>(),
+        [
+            "newsroom",
+            "myblog",
+            "communitychat",
+            "from_banner",
+            "extra_feed"
+        ]
+    );
+    assert!(telegram_sources(&[], "[Telegram](https://example.org)", None).is_empty());
+}
+
+impl Desk {
+    pub(in crate::app) fn update_telegram_sources(&mut self) {
+        let sources = telegram_sources(
+            &self.channel_media.social_links,
+            self.state
+                .channel
+                .as_ref()
+                .map_or("", |ch| ch.description.as_str()),
+            self.channel_media
+                .panels
+                .as_ref()
+                .and_then(|r| r.as_ref().ok()),
+        );
+        self.channel_media.telegram.set_sources(sources);
+    }
 }
 
 fn readable(text: &str, has_glyph: impl Fn(char) -> bool) -> String {
@@ -290,7 +392,7 @@ fn social_icon(link: &ProfileLink) -> Icon {
         .unwrap_or_default()
         .trim_start_matches("www.");
     match (link.service.as_str(), host) {
-        ("telegram", _) | (_, "t.me" | "telegram.me") => Icon::Telegram,
+        ("telegram", _) | (_, "t.me" | "telegram.me" | "telegram.dog") => Icon::Telegram,
         ("discord", _) | (_, "discord.gg" | "discord.com") => Icon::Discord,
         ("donationalerts" | "donation_alerts", _)
         | (_, "donationalerts.com" | "donationalerts.ru") => Icon::Donation,
@@ -439,12 +541,9 @@ impl Desk {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(crate::i18n::format(
-                    "Информация: {0}",
-                    &[name.to_owned()],
-                ))
-                .size(19.)
-                .strong(),
+                RichText::new(crate::i18n::format("Информация: {0}", &[name.to_owned()]))
+                    .size(19.)
+                    .strong(),
             );
             if let Some(channel) = channel {
                 broadcaster_badge(ui, channel);
@@ -463,12 +562,59 @@ impl Desk {
         };
         let mut bio = Vec::new();
         text_parts(&mut bio, description.trim());
-        channel_summary(
-            ui,
-            self.channel_media.followers,
-            &bio,
-            &self.channel_media.social_links,
-        );
+        let goals = self
+            .channel_media
+            .panels
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map_or(&[][..], |panels| panels.goals.as_slice());
+        let summary = |ui: &mut egui::Ui| {
+            channel_summary(
+                ui,
+                self.channel_media.followers,
+                &bio,
+                &self.channel_media.social_links,
+            );
+        };
+        let goal_cards = |ui: &mut egui::Ui| {
+            if goals.is_empty() {
+                return;
+            }
+            ui.label(
+                RichText::new(crate::i18n::format("Цели {0}", &[name.to_owned()]))
+                    .size(16.)
+                    .strong(),
+            );
+            inset(RAIL, 12).corner_radius(10).show(ui, |ui| {
+                for goal in goals {
+                    ui.add(egui::Label::new(RichText::new(goal).strong()).wrap());
+                }
+                if let Ok(page) = TwitchPage::channel(&self.channel_login) {
+                    ui.hyperlink_to(
+                        crate::i18n::text("Канал на Twitch ↗"),
+                        format!("{}/about", page.as_str()),
+                    );
+                }
+            });
+        };
+        let width = ui.available_width();
+        if !goals.is_empty() && width >= 790. {
+            ui.horizontal_top(|ui| {
+                let bio_width = width * 0.68;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(bio_width, 0.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(bio_width);
+                        summary(ui);
+                    },
+                );
+                ui.vertical(goal_cards);
+            });
+        } else {
+            summary(ui);
+            goal_cards(ui);
+        }
         match &self.channel_media.panels {
             Some(Ok(panels)) => {
                 if !panels.cards.is_empty() {

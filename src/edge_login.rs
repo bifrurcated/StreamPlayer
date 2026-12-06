@@ -2,6 +2,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -82,6 +83,28 @@ fn check_directory(path: &Path) -> Result<()> {
 }
 
 impl EdgeProfile {
+    pub fn create() -> Result<Self> {
+        let root = profile_root()?;
+        let profile = Self(rand::random());
+        let id = String::from(profile);
+        let folder = root.join(&id);
+        fs::create_dir(&folder)?;
+        let markers = folder.join(TAG);
+        let initialize = || -> Result<()> {
+            fs::create_dir(&markers)?;
+            fs::File::create_new(markers.join(OWNER))?.write_all(id.as_bytes())?;
+            fs::File::create_new(root.join(format!(".{id}.lease")))?;
+            Ok(())
+        };
+        if let Err(error) = initialize() {
+            let _ = fs::remove_file(markers.join(OWNER));
+            let _ = fs::remove_dir(&markers);
+            let _ = fs::remove_dir(&folder);
+            return Err(error);
+        }
+        Ok(profile)
+    }
+
     pub fn path(&self) -> Result<PathBuf> {
         let id = String::from(*self);
         let path = profile_root()?.join(&id);

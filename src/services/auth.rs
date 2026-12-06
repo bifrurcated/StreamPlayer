@@ -1,6 +1,6 @@
 use super::{now_secs, Services};
 use crate::edge_login::EdgeProfile;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use reqwest::StatusCode;
@@ -13,10 +13,11 @@ use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 use url::Url;
 
+mod webview_login;
+
 pub(crate) const REDIRECT: &str = "http://localhost:17563/oauth/callback";
 const TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
-const SCOPES: [&str; 2] = ["user:read:chat", "user:write:chat"];
-const DISCOVERY_SCOPES: [&str; 2] = ["user:read:follows", "user:read:emotes"];
+const SCOPES: [&str; 2] = ["user:read:follows", "user:read:emotes"];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum AccountProfile {
@@ -45,10 +46,16 @@ pub(super) struct Session {
     pub web_profile: Option<AccountProfile>,
     #[serde(default)]
     viewer_location: Option<ViewerLocation>,
+    #[serde(default)]
+    pub browser_login: bool,
 }
 
 impl Session {
     fn linked_web_profile(&self) -> Option<AccountProfile> {
+        if self.browser_login {
+            // Older builds stored an API-only login in a WebView2 profile.
+            return None;
+        }
         self.web_profile.or_else(|| match &self.viewer_location {
             Some(ViewerLocation::Managed(profile)) => Some(*profile),
             _ => None,
@@ -61,28 +68,6 @@ struct Grant {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: u64,
-}
-
-pub(crate) struct WebAuthorization {
-    pub url: Url,
-    state: String,
-    result: std::sync::mpsc::Sender<Result<String>>,
-}
-
-impl WebAuthorization {
-    /// Consume the registered loopback redirect inside the account view.
-    pub fn handle_redirect(&self, uri: &str) -> bool {
-        let Some((base, query)) = uri.split_once('?') else {
-            return false;
-        };
-        if base != REDIRECT || query.contains('#') {
-            return false;
-        }
-        if let Some(result) = callback_result(&format!("/oauth/callback?{query}"), &self.state) {
-            let _ = self.result.send(result);
-        }
-        true
-    }
 }
 
 #[derive(Deserialize)]
@@ -117,13 +102,28 @@ impl Services {
             .and_then(Session::linked_web_profile)
     }
 
-    pub fn sign_in(
-        &self,
-        client_id: &str,
-        profile: AccountProfile,
-        cancel: &AtomicBool,
-        show: impl FnOnce(WebAuthorization) -> Result<()>,
-    ) -> Result<String> {
+    pub fn obsolete_web_profile(&self) -> Option<AccountProfile> {
+        let lock = self.lock_session();
+        lock.as_ref()
+            .filter(|session| session.browser_login)
+            .and_then(|session| session.web_profile)
+    }
+
+    pub fn forget_obsolete_web_profile(&self, profile: AccountProfile) -> Result<()> {
+        let mut lock = self.lock_session();
+        if let Some(session) = lock
+            .as_mut()
+            .filter(|s| s.browser_login && s.web_profile == Some(profile))
+        {
+            let mut updated = session.clone();
+            updated.web_profile = None;
+            write_session(&self.session_file, &updated)?;
+            *session = updated;
+        }
+        Ok(())
+    }
+
+    pub fn sign_in(&self, client_id: &str, cancel: &AtomicBool, owner: isize) -> Result<String> {
         let client_id = client_id.trim();
         ensure!(
             !client_id.is_empty()
@@ -140,62 +140,46 @@ impl Services {
             ("client_id", client_id),
             ("redirect_uri", REDIRECT),
             ("response_type", "code"),
-            ("scope", &[SCOPES, DISCOVERY_SCOPES].concat().join(" ")),
+            ("scope", &SCOPES.join(" ")),
             ("state", &state),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        show(WebAuthorization {
-            url,
-            state,
-            result: tx,
-        })?;
-        let start = Instant::now();
-        let code = loop {
+        let profile = EdgeProfile::create()?;
+        let result = (|| {
+            let code = webview_login::authorize(url, state, cancel, profile, owner)?;
             ensure!(
                 !cancel.load(Ordering::Acquire),
                 "{}",
                 crate::i18n::text("Вход отменён")
             );
-            ensure!(
-                start.elapsed() < Duration::from_secs(300),
-                "{}",
-                crate::i18n::text("Время ожидания входа истекло")
-            );
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(result) => break result?,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => bail!("{}", crate::i18n::text("Окно входа закрыто")),
-            }
-        };
-        ensure!(
-            !cancel.load(Ordering::Acquire),
-            "{}",
-            crate::i18n::text("Вход отменён")
-        );
-        let grant: Grant = self
-            .http
-            .post(TOKEN_URL)
-            .form(&[
-                ("client_id", client_id),
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("code_verifier", &verifier),
-                ("redirect_uri", REDIRECT),
-            ])
-            .send()?
-            .error_for_status()?
-            .json()?;
-        self.complete_login(client_id, grant, profile, cancel)
+            let grant: Grant = self
+                .http
+                .post(TOKEN_URL)
+                .form(&[
+                    ("client_id", client_id),
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("code_verifier", &verifier),
+                    ("redirect_uri", REDIRECT),
+                ])
+                .send()?
+                .error_for_status()?
+                .json()?;
+            self.complete_login(client_id, grant, cancel, profile)
+        })();
+        if result.is_err() {
+            let _ = profile.retire();
+        }
+        result
     }
 
     fn complete_login(
         &self,
         client_id: &str,
         grant: Grant,
-        profile: AccountProfile,
         cancel: &AtomicBool,
+        profile: EdgeProfile,
     ) -> Result<String> {
         let identity = self
             .identity(&grant.access_token)?
@@ -208,7 +192,7 @@ impl Services {
                     .iter()
                     .all(|p| identity.scopes.iter().any(|s| s == p)),
             "{}",
-            crate::i18n::text("Twitch не предоставил разрешения для чата")
+            crate::i18n::text("Twitch отклонил авторизацию")
         );
         let mut lock = self.lock_session();
         ensure!(
@@ -219,7 +203,7 @@ impl Services {
         if let Some(previous) = lock.as_ref() {
             ensure!(
                 previous.user_id == identity.user_id,
-                "{}", crate::i18n::format("Выбран другой аккаунт Twitch. Выберите аккаунт {0} или сначала выйдите из него в Stream Player.", &[(previous.login).to_string()])
+                "{}", crate::i18n::format("Выбран другой аккаунт Twitch. Выберите аккаунт {0} или сначала выйдите из него в Stream Player.", &[previous.login.clone()])
             );
         }
         let session = Session {
@@ -232,8 +216,9 @@ impl Services {
             user_id: identity.user_id,
             login: identity.login,
             scopes: identity.scopes,
-            web_profile: Some(profile),
+            web_profile: Some(AccountProfile::Edge(profile)),
             viewer_location: None,
+            browser_login: false,
         };
         write_session(&self.session_file, &session)?;
         let login = session.login.clone();
@@ -295,11 +280,9 @@ impl Services {
             session = self.refresh_if_current(&session.access)?;
             identity = self.identity(&session.access)?;
         }
-        let valid = identity.as_ref().filter(|i| {
-            i.user_id == session.user_id
-                && i.client_id == session.client_id
-                && SCOPES.iter().all(|s| i.scopes.iter().any(|x| x == s))
-        });
+        let valid = identity
+            .as_ref()
+            .filter(|i| i.user_id == session.user_id && i.client_id == session.client_id);
         let mut lock = self.lock_session();
         if let Some(current) = lock.as_mut().filter(|s| s.access == session.access) {
             if let Some(i) = valid {
@@ -366,35 +349,24 @@ impl Services {
     }
 }
 
+fn check_wait(cancel: &AtomicBool, start: Instant) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Acquire),
+        "{}",
+        crate::i18n::text("Вход отменён")
+    );
+    ensure!(
+        start.elapsed() < Duration::from_secs(300),
+        "{}",
+        crate::i18n::text("Время ожидания входа истекло")
+    );
+    Ok(())
+}
+
 pub(super) fn nonce() -> String {
     let mut bytes = [0; 32];
     OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub(super) fn callback_result(target: &str, state: &str) -> Option<Result<String>> {
-    let (path, query) = target.split_once('?')?;
-    if path != Url::parse(REDIRECT).ok()?.path() {
-        return None;
-    }
-    let find = |key| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-    };
-    if find("state").as_deref() != Some(state) {
-        return None;
-    }
-    Some(if let Some(error) = find("error") {
-        Err(anyhow!(
-            "{}",
-            crate::i18n::format("Вход отклонён Twitch. {0}", &[(error).to_string()])
-        ))
-    } else {
-        find("code")
-            .filter(|c| !c.is_empty())
-            .context(crate::i18n::text("Twitch не передал код авторизации"))
-    })
 }
 
 pub(super) fn read_session(path: &Path) -> Result<Option<Session>> {
@@ -495,29 +467,10 @@ mod tests {
         assert_eq!(session.linked_web_profile(), Some(AccountProfile::A));
         session.web_profile = Some(AccountProfile::B);
         assert_eq!(session.linked_web_profile(), Some(AccountProfile::B));
+        session.browser_login = true;
+        assert_eq!(session.linked_web_profile(), None);
     }
     use super::*;
-    #[test]
-    fn embedded_redirect_requires_registered_address_and_current_state() {
-        let (result, rx) = std::sync::mpsc::channel();
-        let auth = WebAuthorization {
-            url: Url::parse("https://id.twitch.tv/oauth2/authorize").unwrap(),
-            state: "current".into(),
-            result,
-        };
-        for base in [
-            "https://localhost:17563/oauth/callback",
-            "http://localhost:17563/oauth/callback/extra",
-            "http://localhost:17564/oauth/callback",
-            "http://localhost:17563@elsewhere.invalid/oauth/callback",
-        ] {
-            assert!(!auth.handle_redirect(&format!("{base}?state=current&code=example")));
-        }
-        assert!(auth.handle_redirect(&format!("{REDIRECT}?state=stale&code=old")));
-        assert!(rx.try_recv().is_err());
-        assert!(auth.handle_redirect(&format!("{REDIRECT}?state=current&code=valid")));
-        assert_eq!(rx.try_recv().unwrap().unwrap(), "valid");
-    }
     #[test]
     fn legacy_login_uses_guest_video_until_activation() {
         let old = serde_json::json!({"access":"a","refresh":"r","client_id":"c","expires_at":1,"login":"name","user_id":"1"});
@@ -525,26 +478,6 @@ mod tests {
             serde_json::from_value::<Session>(old).unwrap().web_profile,
             None
         );
-    }
-    #[test]
-    fn callback_rejects_mismatches_and_handles_denial() {
-        assert!(callback_result("/oauth/callback?state=n&code=bad", "expected").is_none());
-        assert!(callback_result("/oauth/callback?code=bad", "expected").is_none());
-        assert!(callback_result("/callback?state=expected&code=old", "expected").is_none());
-        assert!(callback_result("/favicon.ico", "expected").is_none());
-        assert!(callback_result(
-            "/oauth/callback?state=expected&error=access_denied",
-            "expected"
-        )
-        .unwrap()
-        .is_err());
-        assert_eq!(
-            callback_result("/oauth/callback?state=expected&code=a%2Bb", "expected")
-                .unwrap()
-                .unwrap(),
-            "a+b"
-        );
-        assert_eq!(nonce().len(), 43);
     }
     #[test]
     fn account_store_is_encrypted_and_can_rotate() {
@@ -559,6 +492,7 @@ mod tests {
             scopes: vec![],
             web_profile: Some(AccountProfile::A),
             viewer_location: None,
+            browser_login: false,
         };
         write_session(&path, &s).unwrap();
         assert_eq!(

@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $Publisher,
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string] $PublisherDisplayName,
     [Parameter(Mandatory)][version] $StoreVersion,
-    [ValidateNotNullOrEmpty()][string] $DisplayName = 'Stream Player',
+    [ValidateNotNullOrEmpty()][string] $DisplayName = 'TW Stream Player',
     [string] $MakeAppxPath,
     [ValidateSet('x86_64-pc-windows-msvc','x86_64-pc-windows-gnu','x86_64-pc-windows-gnullvm')]
     [string] $Target = 'x86_64-pc-windows-msvc',
@@ -50,7 +50,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
-        $files = @('WebView2Loader.dll','LICENSE','assets/desk-icon.png','docs/privacy.md')
+        $files = @('WebView2Loader.dll','LICENSE','assets/desk-icon.png','docs/privacy.md','telegram-runtime/tor.exe','telegram-runtime/lyrebird.exe')
         foreach ($entry in $zip.Entries) {
             $name = $entry.FullName.Replace('\','/')
             if (!$entry.Name -or ($name -notin $files -and !$name.StartsWith($licenses))) { continue }

@@ -1,7 +1,8 @@
 param(
     [string] $ExecutablePath,
     [string] $Target = '',
-    [string] $HlsRuntimeDirectory
+    [string] $HlsRuntimeDirectory,
+    [string] $OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +18,8 @@ try {
         if (!(Test-Path -LiteralPath $HlsRuntimeDirectory)) {
             $previous = Get-ChildItem -LiteralPath (Join-Path $project 'dist') -Directory -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -match '^StreamPlayer-\d+\.\d+\.\d+(?:-windows-x64)?$' -and
-                    (Test-Path -LiteralPath (Join-Path $_.FullName 'libmpv-2.dll') -PathType Leaf) } |
+                    (Test-Path -LiteralPath (Join-Path $_.FullName 'libmpv-2.dll') -PathType Leaf) -and
+                    (Test-Path -LiteralPath (Join-Path $_.FullName 'telegram-runtime/tor.exe') -PathType Leaf) } |
                 Sort-Object { [version]($_.Name.Split('-')[1]) } -Descending |
                 Select-Object -First 1
             if ($previous) { $HlsRuntimeDirectory = $previous.FullName }
@@ -66,6 +68,23 @@ try {
     $notices = Join-Path $stage 'licenses'
     New-Item -ItemType Directory -Path $notices -Force | Out-Null
     Copy-Item -LiteralPath $ExecutablePath -Destination (Join-Path $stage 'stream-player.exe')
+    $tor = Join-Path $HlsRuntimeDirectory 'telegram-runtime'
+    $transportFiles = @{
+        'tor.exe' = 'A6FDDB8087ECE9E931B565A7289ED9E4DA593C4D76DB2CE16406884E83DD82B9'
+        'lyrebird.exe' = 'A4DB7E0D98079297231B804DEE9F530FACE815BC1127B19636A158EEF77A417C'
+    }
+    $transportDest = [IO.Directory]::CreateDirectory((Join-Path $stage 'telegram-runtime')).FullName
+    foreach ($name in $transportFiles.Keys) {
+        $file = Join-Path $tor $name
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $transportFiles[$name]) { throw "Unexpected Telegram runtime: $file" }
+        Copy-Item -LiteralPath $file -Destination $transportDest
+    }
+    $torNotices = [IO.Directory]::CreateDirectory((Join-Path $notices 'tor')).FullName
+    $sourceNotices = Join-Path $tor 'licenses'
+    if (!(Test-Path -LiteralPath $sourceNotices)) { $sourceNotices = Join-Path $HlsRuntimeDirectory 'licenses/tor' }
+    foreach ($name in 'tor.txt','lyrebird.txt','openssl.txt','libevent.txt','zlib.txt') {
+        Copy-Item -LiteralPath (Join-Path $sourceNotices $name) -Destination $torNotices
+    }
     foreach ($dll in $runtime.Keys) {
         Copy-Item -LiteralPath (Join-Path $HlsRuntimeDirectory $dll) -Destination $stage
     }
@@ -106,7 +125,7 @@ try {
         "$($dep.name) $($dep.version)   $($dep.license)   https://crates.io/crates/$($dep.name)/$($dep.version)"
     }
     $entries | Set-Content -LiteralPath (Join-Path $notices 'rust-packages.txt') -Encoding UTF8
-    $dist = Join-Path $project 'dist'
+    $dist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $project 'dist' }
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $zip = Join-Path $dist ("StreamPlayer-" + $app.version + "-windows-x64.zip")
     # Use a new archive each run so removed dependencies cannot persist.

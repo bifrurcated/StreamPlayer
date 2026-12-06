@@ -221,6 +221,9 @@ impl VideoWindow {
     pub fn handle(&self) -> isize {
         self.hwnd as isize
     }
+    pub fn owner_handle(&self) -> isize {
+        self.parent as isize
+    }
     pub fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.parent) != 0 }
     }

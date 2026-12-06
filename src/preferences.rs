@@ -93,6 +93,7 @@ pub fn live_proxy(input: &str) -> Result<Option<String>> {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub telegram_proxy: String,
     pub language: Option<String>,
     pub engine: Engine,
     pub minimize: Minimize,
@@ -108,6 +109,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            telegram_proxy: String::new(),
             engine: Engine::default(),
             language: None,
             minimize: Minimize::default(),
@@ -124,12 +126,11 @@ impl Default for Preferences {
 
 impl Preferences {
     fn path() -> PathBuf {
-        crate::app_data::directory()
-            .join(if crate::OFFICIAL_ONLY {
-                "playback-official.json"
-            } else {
-                "playback.json"
-            })
+        crate::app_data::directory().join(if crate::OFFICIAL_ONLY {
+            "playback-official.json"
+        } else {
+            "playback.json"
+        })
     }
     pub fn load() -> Self {
         let mut prefs: Self = fs::read(Self::path())
@@ -209,6 +210,7 @@ mod tests {
         Preferences::default().save_at(&p).unwrap();
         Preferences {
             language: Some("es-MX".into()),
+            telegram_proxy: "socks5://127.0.0.1:1080".into(),
             navigation_expanded: Some(true),
             navigation_width: Some(235.),
             community_emotes: false,
@@ -234,6 +236,7 @@ mod tests {
         .unwrap();
         let read: Preferences = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         assert_eq!(read.language.as_deref(), Some("es-MX"));
+        assert_eq!(read.telegram_proxy, "socks5://127.0.0.1:1080");
         assert!(serde_json::from_str::<Preferences>("{}")
             .unwrap()
             .language

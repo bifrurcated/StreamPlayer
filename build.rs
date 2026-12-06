@@ -15,11 +15,8 @@ fn main() {
             ),
         )
         .expect("writing Windows version resource");
-        embed_resource::compile(
-            resource,
-            embed_resource::ParamsIncludeDirs(&["assets"]),
-        )
-        .manifest_required()
-        .expect("compiling Windows application resources");
+        embed_resource::compile(resource, embed_resource::ParamsIncludeDirs(&["assets"]))
+            .manifest_required()
+            .expect("compiling Windows application resources");
     }
 }

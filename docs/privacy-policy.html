@@ -23,12 +23,18 @@
 <body>
   <main>
     <h1>Stream Player Privacy Policy</h1>
-    <p>Last updated <time datetime="2026-12-04">December 4, 2026</time></p>
+    <p>Last updated <time datetime="2026-12-06">December 6, 2026</time></p>
     <p>This policy describes how Stream Player, a Windows desktop app for watching Twitch, handles information.</p>
 
     <h2>Watching streams and using chat</h2>
     <p>When you browse, search, or watch content, Stream Player contacts Twitch and its content delivery servers. These services receive your IP address and information needed for the request, such as a search term, channel name, or video ID. Stream Player uses Microsoft Edge WebView2 to display the embedded Twitch player and chat. Twitch may use cookies or similar browser storage in that embedded experience.</p>
     <p>If you send a chat message, Stream Player or the embedded chat sends it to Twitch. Your Twitch username and message are visible to people who can view that chat.</p>
+
+    <p>Opening the Telegram tab connects to Telegram to display the selected public channel or group. Telegram receives your IP address and the requested channel or group name. If you sign in to Telegram Web, WebView2 stores that session in a separate profile on your device.</p>
+
+    <p>If you configure a proxy for Telegram, the proxy receives your IP address and the destination hostnames. Telegram receives the proxy's outbound IP address. WebView2 establishes HTTPS with Telegram for the web client.</p>
+    <p>When Telegram Web is unreachable directly, or public feed services fail, Stream Player can request bridges from the Tor Project and connect using its bundled Tor transport. Bridge discovery contacts the Tor Project and its HTTPS reflector. The entry bridge sees your connecting IP address, and Telegram sees the IP address of the exit relay.</p>
+    <p>If the public Telegram feed is unavailable, the reader tries an AllOrigins mirror operated by Hexlet, Microlink, and AllOrigins. The service handling a request receives your IP address and the public page URL, including the channel name and the pagination cursor when you read older messages. The reader caches successful public history pages locally (up to 64 MiB) so you can reopen them during outages. This reader uses a separate profile and sends no Telegram or Twitch credentials. The reader uses wsrv.nl to load photo thumbnails. That service receives the public image URL and your IP address. Audio and video load from Telegram's media servers.</p>
 
     <h2>Twitch account access</h2>
     <p>You can watch public streams without signing in. If you sign in, you enter your credentials on the official Twitch page inside Stream Player. Twitch handles password and verification checks. Stream Player uses Twitch OAuth to identify your account and show the channels you follow and the emotes you can use.</p>

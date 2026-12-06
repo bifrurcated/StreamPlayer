@@ -1,7 +1,11 @@
+use super::watch_details::{
+    action_row_width, channel_action_row, channel_buttons, channel_header_layout,
+};
 use super::*;
 use crate::app::channel_media::{clip_matches, ClipDates, ClipPeriod, ClipSort};
 use crate::i18n::short_date as date_text;
 mod clip_calendar;
+mod clip_category;
 
 use time::{format_description::well_known::Rfc3339, Date, Duration, OffsetDateTime, UtcOffset};
 
@@ -394,18 +398,35 @@ impl Desk {
             return None;
         }
         let Some(channel) = self.state.channel.clone() else {
-            if crate::OFFICIAL_ONLY && self.state.login.is_none() && !self.channel_login.is_empty() {
+            if !self.channel_login.is_empty() {
+                self.channel_header(ui, None);
+                if self.page != Page::Channel {
+                    return None;
+                }
+            }
+            if crate::OFFICIAL_ONLY && self.state.login.is_none() && !self.channel_login.is_empty()
+            {
+                channel_tabs(
+                    ui,
+                    &mut self.channel_tab,
+                    true,
+                    self.channel_media.telegram.available(),
+                );
+                if self.channel_tab == ChannelTab::Telegram {
+                    return self.channel_media.telegram.show(
+                        ui,
+                        self.auth_window.handle(),
+                        &self.prefs,
+                        &mut self.telegram_relay,
+                    );
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("guest-channel-about")
                     .show(ui, |ui| self.channel_about(ui, None));
                 return None;
             }
-            ui.heading(if self.channel_login.is_empty() {
-                crate::i18n::text("Канал")
-            } else {
-                &self.channel_login
-            });
             if self.channel_login.is_empty() {
+                ui.heading(crate::i18n::text("Канал"));
                 secondary(
                     ui,
                     crate::i18n::text("Выберите канал на главной или в поиске."),
@@ -421,11 +442,25 @@ impl Desk {
             return None;
         };
         self.load_channel_followers(&channel.id);
-        self.channel_header(ui, &channel);
-        if let Some(tab) = channel_tabs(ui, self.channel_tab) {
-            self.channel_tab = tab;
+        self.check_channel_follow(&channel);
+        self.channel_header(ui, Some(&channel));
+        if self.page != Page::Channel {
+            return None;
         }
-        ui.separator();
+        channel_tabs(
+            ui,
+            &mut self.channel_tab,
+            false,
+            self.channel_media.telegram.available(),
+        );
+        if self.channel_tab == ChannelTab::Telegram {
+            return self.channel_media.telegram.show(
+                ui,
+                self.auth_window.handle(),
+                &self.prefs,
+                &mut self.telegram_relay,
+            );
+        }
         if self.channel_tab == ChannelTab::Chat {
             return Some(self.hls_chat_panel(ui));
         }
@@ -437,46 +472,86 @@ impl Desk {
                 ChannelTab::Clips => self.channel_clips(ui, &channel),
                 ChannelTab::Videos => self.channel_videos(ui),
                 ChannelTab::Schedule => self.channel_schedule(ui, &channel),
-                ChannelTab::Chat => {}
+                ChannelTab::Chat | ChannelTab::Telegram => {}
             });
         None
     }
 
-    fn channel_header(&mut self, ui: &mut egui::Ui, channel: &Channel) {
-        inset(PANEL, 14).corner_radius(10).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                self.art.image(ui, &channel.avatar_url, 64.);
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let name = channel_display_name(ui.ctx(), &channel.name, &channel.login);
-                        ui.label(RichText::new(name).strong().size(25.));
-                        broadcaster_badge(ui, channel);
+    fn channel_header(&mut self, ui: &mut egui::Ui, channel: Option<&Channel>) {
+        let t = crate::i18n::text;
+        let followed = self.follows_selected_channel();
+        let [follow, notifications, _, gift, subscribe] = channel_buttons(followed, true);
+        let buttons = if followed {
+            &[follow, notifications, gift, subscribe][..]
+        } else {
+            &[follow, gift, subscribe][..]
+        };
+        let width = action_row_width(ui, buttons, true);
+        let mut action = None;
+        let mut watch = false;
+        let login = &self.channel_login;
+        let followers = self.channel_media.followers;
+        inset(BASE, 14).corner_radius(10).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.;
+            channel_header_layout(
+                ui,
+                width,
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (avatar, _) = ui.allocate_exact_size(Vec2::splat(64.), Sense::hover());
+                        if !self.art.cover_rounded(
+                            ui,
+                            channel.map_or("", |ch| ch.avatar_url.as_str()),
+                            avatar,
+                            32,
+                        ) {
+                            ui.painter().circle_filled(avatar.center(), 32., RAIL);
+                            Icon::User.paint(
+                                ui.painter(),
+                                Rect::from_center_size(avatar.center(), Vec2::splat(25.)),
+                                FAINT,
+                            );
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let name = channel.map_or(login.as_str(), |ch| {
+                                    channel_display_name(ui.ctx(), &ch.name, &ch.login)
+                                });
+                                ui.add(
+                                    egui::Label::new(RichText::new(name).strong().size(24.))
+                                        .truncate(),
+                                );
+                                if let Some(channel) = channel {
+                                    broadcaster_badge(ui, channel);
+                                }
+                            });
+                            secondary(
+                                ui,
+                                followers.map_or_else(
+                                    || format!("@{login}"),
+                                    |count| crate::i18n::format("{0} фолловеров", &[number(count)]),
+                                ),
+                            );
+                            if channel.is_some_and(|ch| ch.stream_id.is_some()) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(LIVE_RED, t("● В эфире"));
+                                    watch = ui.link(t("Смотреть эфир")).clicked();
+                                });
+                            }
+                        });
                     });
-                    let profile = self.channel_media.followers.map_or_else(
-                        || format!("@{}", channel.login),
-                        |n| {
-                            crate::i18n::format(
-                                "@{0} · {1} фолловеров",
-                                &[channel.login.clone(), number(n)],
-                            )
-                        },
-                    );
-                    secondary(ui, profile);
-                });
-                if channel.stream_id.is_some() {
-                    ui.colored_label(
-                        LIVE_RED,
-                        RichText::new(crate::i18n::text("● В эфире")).strong(),
-                    );
-                    if primary(ui, crate::i18n::text("Смотреть эфир")).clicked() {
-                        self.watch_channel_live(channel);
-                    }
-                }
-                if let Ok(page) = TwitchPage::channel(&channel.login) {
-                    ui.hyperlink_to(crate::i18n::text("Канал на Twitch ↗"), page.as_str());
-                }
-            });
+                },
+                |ui| action = channel_action_row(ui, buttons, true),
+            );
         });
+        if let Some(action) = action {
+            self.open_channel_action(ui, action);
+        }
+        if watch {
+            if let Some(channel) = channel {
+                self.watch_channel_live(channel);
+            }
+        }
         ui.add_space(6.);
     }
 
@@ -535,6 +610,7 @@ impl Desk {
                     &mut self.channel_media.clip_query,
                     &mut self.channel_media.clip_sort,
                 );
+                let category_changed = self.clip_category_picker(ui);
                 ui.add_space(2.);
                 let calendar = ui
                     .horizontal_wrapped(|ui| {
@@ -582,7 +658,7 @@ impl Desk {
                         .clips
                         .retain(|key, _| !matches!(key, ClipFilter::Period(_)) || *key == filter);
                 }
-                edited
+                edited || category_changed
             })
             .inner;
         ui.add_space(10.);
@@ -608,7 +684,16 @@ impl Desk {
         } else {
             (String::new(), ClipSort::Views, 8)
         };
-        let complete = browsing && (!query.is_empty() || sort != ClipSort::Views);
+        let game_id = self
+            .channel_media
+            .clip_category
+            .selected
+            .as_ref()
+            .filter(|_| browsing)
+            .map(|game| game.id.clone());
+        let matches = |clip: &Clip| clip_matches(clip, &query, game_id.as_deref());
+        let complete =
+            browsing && (!query.is_empty() || game_id.is_some() || sort != ClipSort::Views);
         let history = filter == ClipFilter::All && complete;
         let oldest = history && sort == ClipSort::Oldest;
         if oldest {
@@ -616,11 +701,7 @@ impl Desk {
             if archive.has_more()
                 && !archive.feed.loading
                 && archive.feed.error.is_none()
-                && !archive
-                    .feed
-                    .items
-                    .iter()
-                    .any(|clip| clip_matches(clip, &query))
+                && !archive.feed.items.iter().any(matches)
             {
                 self.load_oldest_clips(channel);
             }
@@ -659,11 +740,7 @@ impl Desk {
         } else {
             &self.channel_media.clips[&filter]
         };
-        let mut items: Vec<_> = feed
-            .items
-            .iter()
-            .filter(|clip| clip_matches(clip, &query))
-            .collect();
+        let mut items: Vec<_> = feed.items.iter().filter(|clip| matches(clip)).collect();
         sort.apply(&mut items);
         let selected = media_grid(ui, &items[..items.len().min(limit)], |ui, clip| {
             media_tile(
@@ -713,7 +790,7 @@ impl Desk {
             } else if items.is_empty() && !feed.loading {
                 secondary(
                     ui,
-                    if query.is_empty() {
+                    if query.is_empty() && game_id.is_none() {
                         crate::i18n::text("За выбранный период клипов нет.")
                     } else {
                         crate::i18n::text("Клипы по этому запросу не найдены.")
