@@ -110,7 +110,12 @@ impl Desk {
         }
         if let Some((generation, offset)) = self.state.replay.request() {
             let id = id.clone();
-            self.job(move |s| Event::Replay(generation, reply(s.replay_page(&id, offset))));
+            self.job(move |s| {
+                Event::Replay(
+                    generation,
+                    reply(crate::network_retry::read(|| s.replay_page(&id, offset))),
+                )
+            });
         }
     }
 }

@@ -278,6 +278,22 @@ pub struct Player {
     processing: video_processing::ProcessingState,
 }
 
+/// A freshly initialized core with no file, video output or active reader.
+/// libmpv's client handle can move between threads. The callback context is
+/// boxed and keeps its address when the sole owner moves to the window thread.
+pub(crate) struct IdlePlayer(Player);
+unsafe impl Send for IdlePlayer {}
+
+impl IdlePlayer {
+    pub(crate) fn prepare(hwnd: isize) -> Result<Self> {
+        Player::new(hwnd).map(Self)
+    }
+
+    pub(crate) fn into_player(self) -> Player {
+        self.0
+    }
+}
+
 // The DVR supplies the wall-clock time of a segment's beginning. MPEG-TS
 // can start many hours into the encoder's clock; the UI adds only the
 // elapsed presentation time within this feed to the DVR's timestamp.
@@ -340,6 +356,7 @@ impl Player {
             ("hwdec", "auto"),
             ("volume-max", "150"),
             ("idle", "yes"),
+            ("force-window", "no"),
             ("osc", "no"),
             ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"),
@@ -487,7 +504,9 @@ impl Player {
         self.cancel = Some(cancel);
         let options = match delivery {
             LiveDelivery::LowLatency => "profile=low-latency,cache=no,demuxer-readahead-secs=0.1",
+            LiveDelivery::Adaptive { .. } => "cache=yes,cache-secs=4,demuxer-readahead-secs=4,cache-pause-initial=no,cache-pause-wait=1",
             LiveDelivery::Stable => "cache=yes,cache-secs=3,demuxer-readahead-secs=3,cache-pause-initial=yes,cache-pause-wait=1",
+            LiveDelivery::Proxy1080 => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=no,cache-pause-wait=1",
             LiveDelivery::Parallel => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=yes,cache-pause-wait=6",
         };
         let result = self.load(&url, options);
@@ -560,6 +579,9 @@ impl Player {
         if self.started_entry != self.requested_entry || self.requested_entry.is_none() {
             return None;
         }
+        if self.feed_clock.as_ref().is_some_and(|clock| !clock.playing) {
+            return None;
+        }
         let pts = self.number(c"time-pos")?;
         match &self.feed_clock {
             Some(clock) => clock.elapsed(pts, || self.number(c"demuxer-start-time")),
@@ -573,6 +595,12 @@ impl Player {
             (self.api.get_property)(self.core, key.as_ptr(), 5, (&mut value as *mut f64).cast())
         };
         (status >= 0 && value.is_finite()).then_some(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_height_and_drops(&self) -> Option<(u32, u64)> {
+        let height = self.number(c"width")?.min(self.number(c"height")?) as u32;
+        Some((height, self.number(c"frame-drop-count")? as u64))
     }
 
     pub fn take_events(&mut self) -> Vec<PlayerEvent> {

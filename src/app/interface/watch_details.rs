@@ -321,7 +321,7 @@ impl Desk {
                 .viewers
                 .or_else(|| channel.as_ref().and_then(|ch| ch.viewers)),
             started_at: channel.as_ref().and_then(|ch| ch.started_at.as_deref()),
-            link: self.selected_twitch_page(self.position()).ok(),
+            link: self.selected_twitch_page().ok(),
         };
         let art = &mut self.art;
         let panel = inset(BASE, 12).show(ui, |ui| {

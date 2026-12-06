@@ -224,6 +224,7 @@ pub struct Desk {
     player: Option<Rc<dyn Playback>>,
     multistream: multistream::Multistream,
     saving_clip: bool,
+    updater: crate::updater::Updater,
     clearing_cache: bool,
     cleared_cache: Option<Reply<u64>>,
     window: VideoWindow,
@@ -256,7 +257,7 @@ pub struct Desk {
     proxy_feedback: String,
     signing_out: bool,
     chat_open: bool,
-    volume: f64,
+    volume_save_at: Option<Instant>,
     muted: bool,
     fullscreen: bool,
     player_settings: Option<interface::PlayerSettings>,
@@ -364,6 +365,7 @@ impl Desk {
             player: None,
             multistream: multistream::Multistream::default(),
             saving_clip: false,
+            updater: crate::updater::Updater::new(prefs.check_updates, &cc.egui_ctx),
             clearing_cache: false,
             cleared_cache: None,
             window,
@@ -383,7 +385,7 @@ impl Desk {
             client_id,
             auth_status: String::new(),
             chat_open: true,
-            volume: 80.,
+            volume_save_at: None,
             muted: false,
             fullscreen: false,
             player_settings: None,
@@ -423,14 +425,14 @@ impl Desk {
             self.player = Some(player);
         }
         let player = self.player.as_ref().unwrap();
+        player.set_volume(self.prefs.volume)?;
+        player.set_muted(self.muted)?;
         match &self.state.source {
             Source::Live => player.open_channel(&self.channel_login)?,
             Source::Video(id) => player.open_video(id, start)?,
         }
         self.state.media_open = true;
         self.state.web_emotes_dirty = true;
-        player.set_volume(self.volume)?;
-        player.set_muted(self.muted)?;
         crate::diagnostics::log(
             serde_json::json!({"event":"select","engine":self.prefs.engine,"channel":self.channel_login,
             "kind":if self.state.vod.is_some() {"video"} else {"live"},"reused":reused, "pid":player.browser_pid()}),
@@ -460,9 +462,7 @@ impl Desk {
         self.stop_media();
         self.player_settings = None;
         self.prefs.engine = engine;
-        if engine == Engine::Web {
-            self.volume = self.volume.min(100.);
-        }
+        self.prefs.volume = self.prefs.volume.min(engine.max_volume());
         let saved = self.prefs.save();
         if active {
             self.status = "Переключаем плеер…".into();
@@ -540,6 +540,10 @@ impl Desk {
     }
     fn restore_hls_chat(&mut self) -> bool {
         let now = Instant::now();
+        // Let the first native core load before starting a second media runtime.
+        if self.hls_chat.is_none() && self.player.as_ref().is_some_and(|p| p.initializing()) {
+            return false;
+        }
         if !self.hls_chat_recovery.may_start(now) {
             return false;
         }
@@ -788,10 +792,10 @@ impl Desk {
         }
     }
 
-    fn selected_twitch_page(&self, start: f64) -> Result<TwitchPage> {
+    fn selected_twitch_page(&self) -> Result<TwitchPage> {
         match &self.state.source {
             Source::Live => TwitchPage::channel(&self.channel_login),
-            Source::Video(id) => TwitchPage::video(id, start),
+            Source::Video(id) => TwitchPage::video(id, self.position()),
         }
     }
     fn begin_sign_in(&mut self) {
@@ -1190,7 +1194,7 @@ impl Desk {
                         self.state.quality = snapshot.quality;
                         self.state.qualities = snapshot.qualities;
                         self.muted = snapshot.muted;
-                        self.volume = snapshot.volume;
+                        self.remember_volume(snapshot.volume);
                     }
                 }
             }
@@ -1281,6 +1285,29 @@ impl Desk {
         self.report(result);
     }
 
+    fn remember_volume(&mut self, volume: f64) {
+        if !volume.is_finite() {
+            return;
+        }
+        let volume = volume.clamp(0., self.prefs.engine.max_volume());
+        if (self.prefs.volume - volume).abs() > 0.0001 {
+            self.prefs.volume = volume;
+            let delay = Duration::from_millis(500);
+            self.volume_save_at = Some(Instant::now() + delay);
+            self.ctx.request_repaint_after(delay);
+        }
+    }
+
+    fn flush_volume(&mut self) {
+        if self.volume_save_at.take().is_some() {
+            let result = self.prefs.save();
+            if result.is_err() {
+                self.volume_save_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+            self.report(result);
+        }
+    }
+
     fn report(&mut self, result: Result<()>) {
         if let Err(e) = result {
             self.status = format!("{e:#}");
@@ -1289,6 +1316,7 @@ impl Desk {
 }
 impl Drop for Desk {
     fn drop(&mut self) {
+        self.flush_volume();
         self.state.emote_cancel.store(true, Ordering::Release);
         self.cancel_sign_in();
         self.close_multistream();

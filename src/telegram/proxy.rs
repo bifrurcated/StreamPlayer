@@ -154,7 +154,13 @@ async fn serve(listener: TcpListener, mut worker: watch::Receiver<Option<Url>>) 
     }
 }
 
-fn telegram_target(request_line: &str) -> Option<&str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destinations {
+    Telegram,
+    Twitch,
+}
+
+fn allowed_target(request_line: &str, destinations: Destinations) -> Option<&str> {
     let mut parts = request_line.split_ascii_whitespace();
     if parts.next()? != "CONNECT" {
         return None;
@@ -173,31 +179,36 @@ fn telegram_target(request_line: &str) -> Option<&str> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    let telegram = [
-        "t.me",
-        "telegram.me",
-        "telegram.org",
-        "telegram.dog",
-        "telesco.pe",
-        "cdn-telegram.org",
-        "telegram-cdn.org",
-    ]
-    .iter()
-    .any(|domain| {
+    let domains: &[&str] = match destinations {
+        Destinations::Twitch => &["twitch.tv", "ttvnw.net", "live-video.net", "twitchcdn.net"],
+        Destinations::Telegram => &[
+            "t.me",
+            "telegram.me",
+            "telegram.org",
+            "telegram.dog",
+            "telesco.pe",
+            "cdn-telegram.org",
+            "telegram-cdn.org",
+        ],
+    };
+    let allowed = domains.iter().any(|domain| {
         host == *domain
             || host
                 .strip_suffix(domain)
                 .is_some_and(|prefix| prefix.ends_with('.'))
     });
-    (valid && telegram).then_some(host)
+    (valid && allowed).then_some(host)
 }
 
-pub(super) async fn read_target(client: &mut BufReader<TcpStream>) -> io::Result<Option<String>> {
+pub(super) async fn read_target(
+    client: &mut BufReader<TcpStream>,
+    destinations: Destinations,
+) -> io::Result<Option<String>> {
     const MAX_HEADER: u64 = 16 * 1024;
     let mut limited = client.take(MAX_HEADER);
     let mut line = String::new();
     limited.read_line(&mut line).await?;
-    let Some(host) = telegram_target(&line).map(str::to_owned) else {
+    let Some(host) = allowed_target(&line, destinations).map(str::to_owned) else {
         return Ok(None);
     };
     loop {
@@ -213,7 +224,12 @@ pub(super) async fn read_target(client: &mut BufReader<TcpStream>) -> io::Result
 
 async fn tunnel(stream: TcpStream, mut worker: Url) -> Result<()> {
     let mut client = BufReader::new(stream);
-    let Ok(Ok(Some(host))) = timeout(HANDSHAKE_TIMEOUT, read_target(&mut client)).await else {
+    let Ok(Ok(Some(host))) = timeout(
+        HANDSHAKE_TIMEOUT,
+        read_target(&mut client, Destinations::Telegram),
+    )
+    .await
+    else {
         client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
             .await?;
@@ -302,10 +318,34 @@ mod tests {
     }
 
     #[test]
+    fn twitch_route_accepts_media_but_keeps_telegram_separate() {
+        for host in [
+            "gql.twitch.tv",
+            "usher.ttvnw.net",
+            "video-weaver.ams01.hls.ttvnw.net",
+            "video-edge.live-video.net",
+        ] {
+            let request = format!("CONNECT {host}:443 HTTP/1.1");
+            assert_eq!(allowed_target(&request, Destinations::Twitch), Some(host));
+            assert!(allowed_target(&request, Destinations::Telegram).is_none());
+        }
+        for request in [
+            "CONNECT t.me:443 HTTP/1.1",
+            "CONNECT twitch.tv.other:443 HTTP/1.1",
+            "CONNECT twitch.tv:80 HTTP/1.1",
+        ] {
+            assert!(allowed_target(request, Destinations::Twitch).is_none());
+        }
+    }
+
+    #[test]
     fn connects_only_to_telegram_https_hosts() {
         for host in ["t.me", "cdn1.telesco.pe", "kws4.web.telegram.org"] {
             assert_eq!(
-                telegram_target(&format!("CONNECT {host}:443 HTTP/1.1")),
+                allowed_target(
+                    &format!("CONNECT {host}:443 HTTP/1.1"),
+                    Destinations::Telegram
+                ),
                 Some(host)
             );
         }
@@ -317,7 +357,7 @@ mod tests {
             "CONNECT t.me:80 HTTP/1.1",
             "CONNECT @t.me:443 HTTP/1.1",
         ] {
-            assert!(telegram_target(invalid).is_none());
+            assert!(allowed_target(invalid, Destinations::Telegram).is_none());
         }
     }
 

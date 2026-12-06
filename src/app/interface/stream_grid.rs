@@ -262,12 +262,8 @@ impl Desk {
     }
 
     fn multistream_volume(&mut self, ui: &mut egui::Ui) {
-        let mut volume = self.volume;
-        let maximum = if self.prefs.engine == Engine::Hls {
-            crate::player::HLS_MAX_VOLUME
-        } else {
-            100.
-        };
+        let mut volume = self.prefs.volume;
+        let maximum = self.prefs.engine.max_volume();
         let changed = ui
             .horizontal(|ui| {
                 let (icon, _) = ui.allocate_exact_size(Vec2::splat(20.), Sense::hover());
@@ -287,7 +283,7 @@ impl Desk {
                 self.multistream.error = error.to_string();
                 return;
             }
-            self.volume = volume;
+            self.remember_volume(volume);
             if let Some(index) = self.multistream.audible.filter(|&index| index > 0) {
                 if let Err(error) = self.grid_player(index).and_then(|p| p.set_volume(volume)) {
                     self.multistream.error = error.to_string();

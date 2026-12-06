@@ -157,12 +157,14 @@ impl TelegramHistory {
                         }
                     }
                     match self.web_proxy.as_ref().unwrap().status() {
-                        Status::Connecting(progress) => {
+                        Status::Connecting { attempt, progress } => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(crate::i18n::text("Подключаемся к прокси Telegram Web…"));
-                                if progress > 0 {
-                                    ui.label(format!("{progress}%"));
+                                if progress > 0 || attempt > 1 {
+                                    ui.label(crate::telegram::web_proxy::progress_label(
+                                        attempt, progress,
+                                    ));
                                 }
                             });
                             return None;

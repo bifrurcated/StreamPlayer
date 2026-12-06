@@ -1,11 +1,15 @@
+mod proxy;
+use crate::telegram::web_proxy::{Status as ProxyStatus, WebProxy};
 use crate::{
-    player::{Player, PlayerEvent as MpvEvent, RtxStatus},
+    player::{IdlePlayer, Player, PlayerEvent as MpvEvent, RtxStatus},
     preferences::HlsSettings,
     stream::{self, Feed, HlsClient, LiveDelivery, LiveSession, LocalClip, Variant},
     web_player::{PlaybackState, PlayerEvent, Quality},
 };
 use anyhow::{Context, Result};
 use eframe::egui;
+use proxy::Proxy1080;
+pub(crate) use proxy::{ProxyChoice, PROXY_1080};
 use std::{
     cell::RefCell,
     sync::{atomic::Ordering, mpsc, Arc},
@@ -19,10 +23,16 @@ pub trait Playback {
     fn set_muted(&self, muted: bool) -> Result<()>;
     fn set_volume(&self, volume: f64) -> Result<()>;
     fn set_quality(&self, group: &str) -> Result<()>;
+    fn initializing(&self) -> bool {
+        false
+    }
     fn automatic_quality(&self) -> bool {
         false
     }
     fn refresh_qualities(&self) {}
+    fn proxy_1080_choice(&self) -> Option<ProxyChoice> {
+        None
+    }
     fn apply_hls_settings(&self, _options: &HlsSettings) -> Result<()> {
         Ok(())
     }
@@ -94,9 +104,16 @@ impl Dvr {
     }
 }
 
+enum Manifest {
+    Preview(Vec<Variant>),
+    Complete(Result<Vec<Variant>>),
+}
+
 struct NativeState {
-    player: Player,
+    player: Option<Player>,
+    initializing: Option<mpsc::Receiver<Result<IdlePlayer>>>,
     live_client: HlsClient,
+    proxy_1080: Proxy1080,
     options: HlsSettings,
     live: Option<LiveSession>,
     archive_live: bool,
@@ -105,9 +122,9 @@ struct NativeState {
     video_quality: Option<String>,
     channel: Option<String>,
     variants: Vec<Variant>,
-    resolving: Option<mpsc::Receiver<Result<Vec<Variant>>>>,
+    resolving: Option<mpsc::Receiver<Manifest>>,
     automatic_quality: bool,
-    auto_bandwidth: Option<AutoBandwidth>,
+    upgrade_after: Instant,
     notify_refresh: bool,
     next_refresh: Instant,
     start: f64,
@@ -117,44 +134,69 @@ struct NativeState {
     changed: bool,
 }
 
-#[derive(Clone, Copy)]
-struct AutoBandwidth {
-    limit: u64,
-    next_upgrade: Instant,
-}
+const UPGRADE_INTERVAL: Duration = Duration::from_secs(10);
+const AFTER_SLOW_DOWNLOAD: Duration = Duration::from_secs(30);
 
 impl NativeState {
+    fn ready_player(&mut self) -> Result<&mut Player> {
+        self.player
+            .as_mut()
+            .context(crate::i18n::text("Плеер не открыт"))
+    }
+
+    fn finish_initialization(&mut self) -> Result<bool> {
+        let Some(rx) = &self.initializing else {
+            return Ok(self.player.is_some());
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(error) => Err(error.into()),
+        };
+        self.initializing = None;
+        let mut player = result?.into_player();
+        player.set_render_quality(self.options.render)?;
+        player.set_video_processing(self.options.video_processing())?;
+        if self.options.compressor {
+            player.set_compressor(true)?;
+        }
+        player.set_volume(self.state.volume)?;
+        player.set_muted(self.state.muted)?;
+        if self.audio_only {
+            player.set_audio_only(true)?;
+        }
+        player.set_paused(self.user_paused || self.minimize_pause)?;
+        self.player = Some(player);
+        Ok(true)
+    }
+
     fn dvr_position(&self) -> Option<i64> {
-        self.replay_start
-            .map(|start| start + (self.player.position().unwrap_or(0.) * 1000.) as i64)
+        self.replay_start.map(|start| {
+            start
+                + (self
+                    .player
+                    .as_ref()
+                    .and_then(Player::position)
+                    .unwrap_or(0.)
+                    * 1000.) as i64
+        })
     }
 
     fn resume_live(&mut self) -> Result<()> {
-        let feed = self
+        let live = self
             .live
             .as_ref()
-            .context(crate::i18n::text("Плеер не подключён к эфиру"))?
-            .live();
-        self.feed(feed)?;
+            .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
+        self.feed(live.live(), live.delivery())?;
         self.replay_start = None;
         self.sync_pause()
     }
-    fn live_delivery(&self) -> LiveDelivery {
-        if self.auto_bandwidth.is_some() && !self.audio_only {
-            LiveDelivery::Parallel
-        } else if self.options.low_latency {
-            LiveDelivery::LowLatency
-        } else {
-            LiveDelivery::Stable
-        }
-    }
-
-    fn feed(&mut self, feed: Feed) -> Result<()> {
+    fn feed(&mut self, feed: Feed, delivery: LiveDelivery) -> Result<()> {
         let flag = feed.cancel_handle();
-        self.player.play_stream(
+        self.ready_player()?.play_stream(
             Box::new(feed),
             Arc::new(move || flag.store(true, Ordering::Release)),
-            self.live_delivery(),
+            delivery,
         )?;
         self.state.playing = false;
         Ok(())
@@ -162,20 +204,30 @@ impl NativeState {
     fn load(&mut self, index: usize, start: f64) -> Result<()> {
         let v = self.variants[index].clone();
         let group = v.key().to_owned();
-        if let Some(channel) = &self.channel {
-            let (session, feed) = LiveSession::start_with_options(
-                self.live_client.for_variant(&v)?.clone(),
-                channel.clone(),
-                v,
-                self.archive_live,
-                self.live_delivery(),
-            )?;
-            self.feed(feed)?;
-            self.live = Some(session);
+        if self.channel.is_some() {
+            self.load_live(self.live_client.clone(), v, group)
         } else {
-            self.player.play_url(&v.url, start)?;
+            self.ready_player()?.play_url(&v.url, start)?;
             self.live.take();
+            self.state.quality = group;
+            self.replay_start = None;
+            self.state.playing = false;
+            self.sync_pause()
         }
+    }
+    fn load_live(&mut self, client: HlsClient, variant: Variant, group: String) -> Result<()> {
+        let channel = self
+            .channel
+            .clone()
+            .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
+        let delivery = live_delivery(&variant, self.options.low_latency, self.automatic_quality);
+        let (session, feed) =
+            LiveSession::start_with_options(client, channel, variant, self.archive_live, delivery)?;
+        self.install_live(session, feed, group)
+    }
+    fn install_live(&mut self, session: LiveSession, feed: Feed, group: String) -> Result<()> {
+        self.feed(feed, session.delivery())?;
+        self.live = Some(session);
         self.state.quality = group;
         self.replay_start = None;
         self.state.playing = false;
@@ -183,9 +235,14 @@ impl NativeState {
     }
     fn sync_pause(&mut self) -> Result<()> {
         let paused = self.user_paused || self.minimize_pause;
-        self.player.set_paused(paused)?;
+        if let Some(player) = &self.player {
+            player.set_paused(paused)?;
+        }
         self.state.paused = paused;
         if paused {
+            if let Some(live) = &self.live {
+                live.cancel_upgrade();
+            }
             self.state.playing = false;
         }
         self.changed = true;
@@ -198,8 +255,8 @@ impl NativeState {
                 return index;
             }
         }
-        if let Some(adaptive) = self.auto_bandwidth.filter(|_| self.automatic_quality) {
-            return quality_within_bandwidth(found, self.options.codec.as_deref(), adaptive.limit);
+        if self.channel.is_some() && self.automatic_quality {
+            return live_auto_quality(found, self.options.codec.as_deref(), previous);
         }
         rendition_after_refresh(
             found,
@@ -222,7 +279,8 @@ impl NativeState {
         let index = self.preferred_index(&found, previous_video.or(old));
         let next = &found[index];
         let keep_playing = self.replay_start.is_some()
-            || old.is_some_and(|v| same_rendition(v, next) && v.via_proxy == next.via_proxy);
+            || self.state.quality == PROXY_1080
+            || old.is_some_and(|v| same_rendition(v, next));
         if keep_playing && self.replay_start.is_some() {
             // Apply automatic upgrades after the viewer returns to the live edge.
             return Ok(());
@@ -235,6 +293,11 @@ impl NativeState {
                 return Err(error);
             }
         }
+        self.update_qualities();
+        Ok(())
+    }
+
+    fn update_qualities(&mut self) {
         self.state.qualities = self
             .variants
             .iter()
@@ -246,82 +309,94 @@ impl NativeState {
             })
             .collect();
         self.changed = true;
-        Ok(())
     }
 
     fn adapt_live_quality(&mut self) -> Result<()> {
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        let applied = live.take_upgrade();
+        let delivery = live.delivery();
+        if let Some((selected, fresh)) = live.take_fresh_routes() {
+            for track in &mut self.variants {
+                if let Some(updated) = fresh.iter().find(|v| same_rendition(v, track)) {
+                    track.url.clone_from(&updated.url);
+                }
+            }
+            self.state.quality = selected.key().to_owned();
+            if let Some(existing) = self.variants.iter_mut().find(|v| v.key() == selected.key()) {
+                *existing = selected;
+            } else {
+                self.variants.push(selected);
+            }
+            self.update_qualities();
+        }
+        if let Some((quality, reader)) = applied {
+            if let Some(feed) = reader.filter(|_| self.replay_start.is_none()) {
+                self.feed(feed, delivery)?;
+                self.sync_pause()?;
+            }
+            self.state.quality = quality;
+            self.changed = true;
+            self.upgrade_after = Instant::now() + UPGRADE_INTERVAL;
+        }
         if !self.automatic_quality
             || self.audio_only
             || self.replay_start.is_some()
             || self.state.paused
+            || !matches!(self.proxy_1080, Proxy1080::Idle | Proxy1080::Failed(_))
         {
             return Ok(());
         }
         let Some(current) = self.variants.iter().find(|v| v.key() == self.state.quality) else {
             return Ok(());
         };
-        let Some(live) = self.live.as_ref() else {
-            return Ok(());
-        };
+        let live = self.live.as_ref().unwrap();
         let now = Instant::now();
-        let slower = live.take_slow_bandwidth();
-        let limit = if let Some(measured) = slower {
-            // The first sample came from a single request. More than one
-            // completed segment can download in parallel after this switch.
-            let bandwidth = if self.auto_bandwidth.is_none() {
-                if measured == 0 {
-                    1_000_000
-                } else {
-                    measured.saturating_mul(stream::PARALLEL_SEGMENTS as u64)
-                }
-            } else {
-                measured
-            };
-            [
-                self.auto_bandwidth.map(|adaptive| adaptive.limit),
-                current.bandwidth.checked_sub(1),
-            ]
-            .into_iter()
-            .flatten()
-            .fold(bandwidth, u64::min)
-        } else if self
-            .auto_bandwidth
-            .is_some_and(|adaptive| now >= adaptive.next_upgrade)
-        {
-            let Some(bandwidth) = live.sustained_bandwidth() else {
-                return Ok(());
-            };
-            bandwidth
-        } else {
-            return Ok(());
-        };
-        let next = quality_within_bandwidth(&self.variants, self.options.codec.as_deref(), limit);
-        if slower.is_none() && self.variants[next].height <= current.height {
-            return Ok(());
-        }
-        // Retain the current limit across manifest refreshes and give the
-        // buffer time to settle before testing a higher quality again.
-        let old_limit = self.auto_bandwidth.replace(AutoBandwidth {
-            limit,
-            next_upgrade: now + Duration::from_secs(40),
-        });
-        if old_limit.is_none() || !same_rendition(current, &self.variants[next]) {
-            crate::diagnostics::log(serde_json::json!({
-                "event":"hls-auto-bandwidth", "limit":limit,
-                "from":current.key(), "to":self.variants[next].key(),
-            }));
-            if let Err(error) = self.load(next, 0.) {
-                self.auto_bandwidth = old_limit;
-                return Err(error);
+        let codec = self.options.codec.as_deref();
+        if let Some(limit) = live.take_slow_bandwidth() {
+            live.cancel_upgrade();
+            self.upgrade_after = now + AFTER_SLOW_DOWNLOAD;
+            if let Some(next) = lower_quality(&self.variants, current, codec, limit) {
+                crate::diagnostics::log(
+                    serde_json::json!({"event":"hls-auto-downgrade","from":current.height,"to":self.variants[next].height,"limit":limit}),
+                );
+                self.load(next, 0.)?;
+            }
+        } else if self.state.playing && now >= self.upgrade_after {
+            if let Some(next) = live
+                .sustained_bandwidth()
+                .and_then(|limit| next_quality(&self.variants, current, codec, limit))
+            {
+                live.prepare_upgrade(&self.live_client, &self.variants[next]);
+                self.upgrade_after = now + UPGRADE_INTERVAL;
             }
         }
         Ok(())
     }
 
-    fn poll(&mut self, out: &mut Vec<PlayerEvent>) -> Result<()> {
+    fn proxy_failed(&mut self, message: String, out: &mut Vec<PlayerEvent>) {
+        if self.state.quality == PROXY_1080 {
+            self.live.take();
+            self.state.playing = false;
+        }
+        self.proxy_1080 = Proxy1080::Failed(message.clone());
+        out.push(PlayerEvent::Notice(message));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context, out: &mut Vec<PlayerEvent>) -> Result<()> {
+        if !self.finish_initialization()? {
+            return Ok(());
+        }
         if let Some(rx) = &self.resolving {
             let result = match rx.try_recv() {
-                Ok(result) => Some(result),
+                Ok(Manifest::Preview(found)) => {
+                    if self.live.is_none() {
+                        self.apply_manifest(found)?;
+                    }
+                    None
+                }
+                Ok(Manifest::Complete(result)) => Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
                     "{}",
                     crate::i18n::text("Получение HLS-потока прервалось")
@@ -345,17 +420,34 @@ impl NativeState {
                 }
             }
         }
+        if let Some(channel) = self.channel.as_deref() {
+            if let Some(result) = self.proxy_1080.poll(
+                ctx,
+                &self.live_client,
+                channel,
+                self.options.codec.as_deref(),
+                self.archive_live,
+                self.options.proxy.as_deref(),
+            ) {
+                if let Err(error) = result.and_then(|(session, feed)| {
+                    self.install_live(session, feed, PROXY_1080.to_owned())?;
+                    self.automatic_quality = false;
+                    Ok(())
+                }) {
+                    self.proxy_failed(format!("{error:#}"), out);
+                }
+            }
+        }
         self.adapt_live_quality()?;
-        if let Some(feed) = self
+        if let Some(live) = self
             .live
             .as_ref()
             .filter(|s| s.take_resync() && self.replay_start.is_none())
-            .map(|s| s.live())
         {
-            self.feed(feed)?;
+            self.feed(live.live(), live.delivery())?;
             self.sync_pause()?;
         }
-        for ev in self.player.take_events() {
+        for ev in self.ready_player()?.take_events() {
             match ev {
                 MpvEvent::Playing if !self.state.paused => {
                     self.state.playing = true;
@@ -373,6 +465,7 @@ impl NativeState {
                     self.state.playing = false;
                     out.push(PlayerEvent::Ended);
                 }
+                MpvEvent::Error(e) if self.state.quality == PROXY_1080 => self.proxy_failed(e, out),
                 MpvEvent::Error(e) => {
                     self.state.playing = false;
                     out.push(PlayerEvent::Error(e));
@@ -384,6 +477,7 @@ impl NativeState {
 }
 
 pub struct HlsPlayer {
+    hwnd: isize,
     native: RefCell<NativeState>,
     ctx: egui::Context,
 }
@@ -399,17 +493,14 @@ impl HlsPlayer {
         archive_live: bool,
     ) -> Result<Self> {
         anyhow::ensure!(!crate::OFFICIAL_ONLY, "Native HLS disabled in this build");
-        let mut player = Player::new(hwnd)?;
-        player.set_render_quality(options.render)?;
-        player.set_video_processing(options.video_processing())?;
-        if options.compressor {
-            player.set_compressor(true)?;
-        }
         Ok(Self {
+            hwnd,
             native: RefCell::new(NativeState {
-                player,
+                player: None,
+                initializing: None,
                 options: options.clone(),
                 live_client: stream::live_client(options)?,
+                proxy_1080: Proxy1080::Idle,
                 live: None,
                 archive_live,
                 replay_start: None,
@@ -419,14 +510,17 @@ impl HlsPlayer {
                 variants: vec![],
                 resolving: None,
                 automatic_quality: true,
-                auto_bandwidth: None,
+                upgrade_after: Instant::now() + UPGRADE_INTERVAL,
                 notify_refresh: false,
                 next_refresh: Instant::now(),
                 start: 0.,
                 user_paused: false,
                 minimize_pause: false,
                 changed: false,
-                state: PlaybackState::default(),
+                state: PlaybackState {
+                    volume: 100.,
+                    ..Default::default()
+                },
             }),
             ctx,
         })
@@ -436,7 +530,22 @@ impl HlsPlayer {
         s.live.take();
         s.replay_start = None;
         s.video_quality = None;
-        s.player.stop()?;
+        if let Some(player) = &mut s.player {
+            player.stop()?;
+        } else if s.initializing.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let hwnd = self.hwnd;
+            let ctx = self.ctx.clone();
+            std::thread::Builder::new()
+                .name("mpv-startup".into())
+                .spawn(move || {
+                    if tx.send(IdlePlayer::prepare(hwnd)).is_ok() {
+                        ctx.request_repaint();
+                    }
+                })?;
+            s.initializing = Some(rx);
+        }
+        s.proxy_1080 = Proxy1080::Idle;
         s.channel = live.then(|| key.to_owned());
         s.start = start;
         s.variants.clear();
@@ -446,28 +555,28 @@ impl HlsPlayer {
         s.user_paused = false;
         s.sync_pause()?;
         s.automatic_quality = true;
-        s.auto_bandwidth = None;
+        s.upgrade_after = Instant::now() + UPGRADE_INTERVAL;
         s.notify_refresh = false;
         s.resolving = Some(self.resolve(key, live.then_some(&s.live_client)));
         Ok(())
     }
 
-    fn resolve(
-        &self,
-        key: &str,
-        live_client: Option<&HlsClient>,
-    ) -> mpsc::Receiver<Result<Vec<Variant>>> {
+    fn resolve(&self, key: &str, live_client: Option<&HlsClient>) -> mpsc::Receiver<Manifest> {
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         let key = key.to_owned();
         let live_client = live_client.cloned();
         std::thread::spawn(move || {
             let found = if let Some(client) = live_client {
-                stream::resolve_live(&client, &key)
+                stream::resolve_live_with_preview(&client, &key, |found| {
+                    if tx.send(Manifest::Preview(found.to_vec())).is_ok() {
+                        ctx.request_repaint();
+                    }
+                })
             } else {
                 stream::resolve_vod(&key)
             };
-            if tx.send(found).is_ok() {
+            if tx.send(Manifest::Complete(found)).is_ok() {
                 ctx.request_repaint();
             }
         });
@@ -475,8 +584,15 @@ impl HlsPlayer {
     }
 }
 impl Playback for HlsPlayer {
+    fn initializing(&self) -> bool {
+        self.native.borrow().initializing.is_some()
+    }
     fn rtx_status(&self) -> RtxStatus {
-        self.native.borrow().player.rtx_status()
+        self.native
+            .borrow()
+            .player
+            .as_ref()
+            .map_or(RtxStatus::Off, Player::rtx_status)
     }
 
     fn apply_hls_settings(&self, options: &HlsSettings) -> Result<()> {
@@ -486,45 +602,48 @@ impl Playback for HlsPlayer {
         if options.proxy != old.proxy || options.proxy_for_source != old.proxy_for_source {
             next_live_client = Some(stream::live_client(options)?);
         }
-        let auto_bandwidth = s.auto_bandwidth.filter(|_| next_live_client.is_none());
+        if s.player.is_none() {
+            s.options = options.clone();
+            if let Some(client) = next_live_client {
+                s.live_client = client;
+                if let Some(channel) = &s.channel {
+                    s.resolving = Some(self.resolve(channel, Some(&s.live_client)));
+                }
+            }
+            return Ok(());
+        }
+
         let current = s.variants.iter().position(|v| v.key() == s.state.quality);
         let next = if s.audio_only {
             current
-        } else if options.codec != old.codec {
-            if let Some(adaptive) = auto_bandwidth.filter(|_| s.automatic_quality) {
-                Some(quality_within_bandwidth(
-                    &s.variants,
-                    options.codec.as_deref(),
-                    adaptive.limit,
-                ))
-            } else {
-                let height = current
-                    .filter(|_| !s.automatic_quality)
-                    .map(|i| s.variants[i].height);
-                choose_codec(&s.variants, options.codec.as_deref(), height).or(current)
-            }
+        } else if options.codec != old.codec && s.state.quality != PROXY_1080 {
+            let height = current
+                .filter(|_| !s.automatic_quality || s.channel.is_some())
+                .map(|i| s.variants[i].height);
+            choose_codec(&s.variants, options.codec.as_deref(), height).or(current)
         } else {
             current
         };
+        let player = s.ready_player()?;
         if options.render != old.render {
-            if let Err(error) = s.player.set_render_quality(options.render) {
-                let _ = s.player.set_render_quality(old.render);
+            if let Err(error) = player.set_render_quality(options.render) {
+                let _ = player.set_render_quality(old.render);
                 return Err(error);
             }
         }
         if options.compressor != old.compressor {
-            if let Err(error) = s.player.set_compressor(options.compressor) {
-                let _ = s.player.set_render_quality(old.render);
+            if let Err(error) = player.set_compressor(options.compressor) {
+                let _ = player.set_render_quality(old.render);
                 return Err(error);
             }
         }
         let effects = options.video_processing();
         let previous_effects = old.video_processing();
         if effects != previous_effects {
-            if let Err(error) = s.player.set_video_processing(effects) {
-                let _ = s.player.set_video_processing(previous_effects);
-                let _ = s.player.set_render_quality(old.render);
-                let _ = s.player.set_compressor(old.compressor);
+            if let Err(error) = player.set_video_processing(effects) {
+                let _ = player.set_video_processing(previous_effects);
+                let _ = player.set_render_quality(old.render);
+                let _ = player.set_compressor(old.compressor);
                 return Err(error);
             }
         }
@@ -532,21 +651,32 @@ impl Playback for HlsPlayer {
         if let Some(index) = next.filter(|i| {
             current != Some(*i) || (s.channel.is_some() && old.low_latency != options.low_latency)
         }) {
-            let start = s.player.position().unwrap_or(s.start);
+            let start = s
+                .player
+                .as_ref()
+                .and_then(Player::position)
+                .unwrap_or(s.start);
             if let Err(error) = s.load(index, start) {
-                s.options = old;
-                let _ = s.player.set_render_quality(s.options.render);
-                let _ = s.player.set_compressor(s.options.compressor);
+                s.options = old.clone();
+                let player = s.ready_player()?;
+                let _ = player.set_render_quality(old.render);
+                let _ = player.set_compressor(old.compressor);
                 if effects != previous_effects {
-                    let _ = s.player.set_video_processing(previous_effects);
+                    let _ = player.set_video_processing(previous_effects);
                 }
                 return Err(error);
             }
         }
         if let Some(client) = next_live_client {
+            s.proxy_1080 = Proxy1080::Idle;
             s.live_client = client;
+            if let Some(channel) = &s.channel {
+                s.resolving = Some(self.resolve(channel, Some(&s.live_client)));
+                // The same rendition on a new route needs a new session.
+                s.state.quality.clear();
+            }
         }
-        s.auto_bandwidth = auto_bandwidth;
+
         Ok(())
     }
     fn open_channel(&self, channel: &str) -> Result<()> {
@@ -567,14 +697,23 @@ impl Playback for HlsPlayer {
     }
     fn set_volume(&self, volume: f64) -> Result<()> {
         let mut s = self.native.borrow_mut();
-        s.player.set_volume(volume)?;
+        anyhow::ensure!(
+            volume.is_finite(),
+            "{}",
+            crate::i18n::text("Недопустимая громкость")
+        );
+        if let Some(player) = &s.player {
+            player.set_volume(volume)?;
+        }
         s.state.volume = volume.clamp(0., crate::player::HLS_MAX_VOLUME);
         s.changed = true;
         Ok(())
     }
     fn set_muted(&self, muted: bool) -> Result<()> {
         let mut s = self.native.borrow_mut();
-        s.player.set_muted(muted)?;
+        if let Some(player) = &s.player {
+            player.set_muted(muted)?;
+        }
         s.state.muted = muted;
         s.changed = true;
         Ok(())
@@ -586,8 +725,41 @@ impl Playback for HlsPlayer {
             "{}",
             crate::i18n::text("Сначала выключите режим «Только аудио»")
         );
+        if group == PROXY_1080 {
+            let choice = s
+                .proxy_1080
+                .choice(&s.variants)
+                .context(crate::i18n::text("Качество недоступно"))?;
+            if !choice.selected {
+                if let Some(live) = &s.live {
+                    live.cancel_upgrade();
+                }
+                let state = &mut *s;
+                let channel = state
+                    .channel
+                    .as_deref()
+                    .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
+                state.proxy_1080.start(
+                    state.options.proxy.as_deref(),
+                    0,
+                    &self.ctx,
+                    &state.live_client,
+                    channel,
+                    state.options.codec.as_deref(),
+                )?;
+                self.ctx.request_repaint();
+            }
+            return Ok(());
+        }
         let auto = group == "auto";
-        let i = if auto {
+        let i = if auto && s.channel.is_some() && !s.variants.is_empty() {
+            let previous = s.variants.iter().find(|v| v.key() == s.state.quality);
+            Some(live_auto_quality(
+                &s.variants,
+                s.options.codec.as_deref(),
+                previous,
+            ))
+        } else if auto {
             choose_codec(&s.variants, s.options.codec.as_deref(), None)
                 .or_else(|| s.variants.iter().position(|v| !v.audio_only))
                 .or_else(|| (!s.variants.is_empty()).then_some(0))
@@ -599,15 +771,21 @@ impl Playback for HlsPlayer {
             drop(s);
             return self.set_audio_only(true);
         }
-        let old_limit = s.auto_bandwidth.take();
-        if old_limit.is_some() || s.variants[i].key() != s.state.quality {
-            let start = s.player.position().unwrap_or(s.start);
+        let was_auto = s.automatic_quality;
+        s.automatic_quality = auto;
+        if (s.channel.is_some() && auto != was_auto) || s.variants[i].key() != s.state.quality {
+            let start = s
+                .player
+                .as_ref()
+                .and_then(Player::position)
+                .unwrap_or(s.start);
             if let Err(error) = s.load(i, start) {
-                s.auto_bandwidth = old_limit;
+                s.automatic_quality = was_auto;
                 return Err(error);
             }
         }
-        s.automatic_quality = auto;
+        s.proxy_1080 = Proxy1080::Idle;
+        s.upgrade_after = Instant::now() + UPGRADE_INTERVAL;
         Ok(())
     }
     fn audio_only(&self) -> bool {
@@ -620,6 +798,9 @@ impl Playback for HlsPlayer {
             return Ok(());
         }
         let current = s.variants.iter().position(|v| v.key() == s.state.quality);
+        if let Some(live) = &s.live {
+            live.cancel_upgrade();
+        }
         let previous_video = if enabled {
             current
                 .filter(|&i| !s.variants[i].audio_only)
@@ -627,7 +808,9 @@ impl Playback for HlsPlayer {
         } else {
             s.video_quality.clone()
         };
-        s.player.set_audio_only(enabled)?;
+        if let Some(player) = &s.player {
+            player.set_audio_only(enabled)?;
+        }
         s.audio_only = enabled;
         let wanted = previous_video
             .as_ref()
@@ -637,11 +820,12 @@ impl Playback for HlsPlayer {
             if Some(next) != current {
                 if let Err(error) = s.load(next, 0.) {
                     s.audio_only = !enabled;
-                    let _ = s.player.set_audio_only(!enabled);
+                    let _ = s.ready_player()?.set_audio_only(!enabled);
                     return Err(error);
                 }
             }
         }
+        s.proxy_1080 = Proxy1080::Idle;
         s.video_quality = if enabled { previous_video } else { None };
         Ok(())
     }
@@ -665,8 +849,13 @@ impl Playback for HlsPlayer {
             };
             time = time.max(next);
         }
+        let delivery = live.delivery();
         let (start, feed) = live.rewind(time)?;
-        s.feed(feed)?;
+        live.cancel_upgrade();
+        s.feed(feed, delivery)?;
+        if !matches!(s.proxy_1080, Proxy1080::Playing { .. }) {
+            s.proxy_1080 = Proxy1080::Idle;
+        }
         s.replay_start = Some(start);
         s.sync_pause()
     }
@@ -692,6 +881,19 @@ impl Playback for HlsPlayer {
     fn automatic_quality(&self) -> bool {
         self.native.borrow().automatic_quality
     }
+    fn proxy_1080_choice(&self) -> Option<ProxyChoice> {
+        let s = self.native.borrow();
+        if s.channel.is_none() || s.audio_only {
+            return None;
+        }
+        let mut choice = s.proxy_1080.choice(&s.variants)?;
+        if matches!(s.proxy_1080, Proxy1080::Playing { .. }) {
+            if let Some(live) = &s.live {
+                choice.hint = live.status();
+            }
+        }
+        Some(choice)
+    }
     fn refresh_qualities(&self) {
         let mut s = self.native.borrow_mut();
         if let Some(key) = &s.channel {
@@ -702,7 +904,11 @@ impl Playback for HlsPlayer {
         }
     }
     fn position(&self) -> Option<f64> {
-        self.native.borrow().player.position()
+        self.native
+            .borrow()
+            .player
+            .as_ref()
+            .and_then(Player::position)
     }
     fn seek(&self, seconds: f64) -> Result<()> {
         let mut s = self.native.borrow_mut();
@@ -720,7 +926,7 @@ impl Playback for HlsPlayer {
             s.start = seconds;
             return Ok(());
         }
-        s.player.seek(seconds)
+        s.ready_player()?.seek(seconds)
     }
     fn take_events(&self) -> Vec<PlayerEvent> {
         let mut s = self.native.borrow_mut();
@@ -730,7 +936,7 @@ impl Playback for HlsPlayer {
                 s.resolving = Some(self.resolve(key, Some(&s.live_client)));
             }
         }
-        if let Err(e) = s.poll(&mut out) {
+        if let Err(e) = s.poll(&self.ctx, &mut out) {
             s.state.playing = false;
             out.push(PlayerEvent::Error(format!("{e:#}")));
         }
@@ -742,6 +948,18 @@ impl Playback for HlsPlayer {
             out.push(PlayerEvent::State(s.state.clone()));
         }
         out
+    }
+}
+
+fn live_delivery(variant: &Variant, low_latency: bool, automatic: bool) -> LiveDelivery {
+    if automatic && !variant.audio_only {
+        LiveDelivery::Adaptive { low_latency }
+    } else if !variant.audio_only && variant.height >= 1080 {
+        LiveDelivery::Parallel
+    } else if low_latency {
+        LiveDelivery::LowLatency
+    } else {
+        LiveDelivery::Stable
     }
 }
 
@@ -759,16 +977,34 @@ fn choose_codec(
         .map(|(i, _)| i)
 }
 
-fn quality_within_bandwidth(variants: &[Variant], codec: Option<&str>, limit: u64) -> usize {
+fn live_auto_quality(
+    variants: &[Variant],
+    codec: Option<&str>,
+    previous: Option<&Variant>,
+) -> usize {
+    if let Some(index) = previous
+        .filter(|v| !v.audio_only)
+        .and_then(|old| variants.iter().position(|v| same_rendition(v, old)))
+    {
+        return index;
+    }
+    // Prefer the highest video up to 360p at startup. If the channel only
+    // offers larger renditions, start at the smallest available one.
+    let ceiling = previous.filter(|v| v.height > 0).map_or(360, |v| v.height);
     let video = variants.iter().enumerate().filter(|(_, v)| !v.audio_only);
-    let mut fits = video
+    video
         .clone()
-        .filter(|(_, v)| v.bandwidth != 0 && v.bandwidth <= limit);
-    fits.clone()
-        .find(|(_, v)| codec.is_none_or(|codec| v.codec == codec))
-        .or_else(|| fits.next())
+        .filter(|(_, v)| v.height != 0)
+        .min_by_key(|(_, v)| {
+            (
+                v.height > ceiling,
+                v.height.abs_diff(ceiling),
+                codec.is_some_and(|c| c != v.codec),
+                v.bandwidth,
+            )
+        })
         .or_else(|| {
-            video.rev().min_by_key(|(_, v)| {
+            video.min_by_key(|(_, v)| {
                 if v.bandwidth == 0 {
                     u64::MAX
                 } else {
@@ -779,6 +1015,80 @@ fn quality_within_bandwidth(variants: &[Variant], codec: Option<&str>, limit: u6
         .map_or(0, |(index, _)| index)
 }
 
+// Resolution is optional in HLS. Some masters provide only bitrates, and
+// Twitch can advertise the original without specifying its dimensions.
+fn quality_rank(variant: &Variant, known_heights: bool) -> Option<u64> {
+    if variant.audio_only {
+        return None;
+    }
+    if !known_heights {
+        return (variant.bandwidth > 0).then_some(variant.bandwidth);
+    }
+    match variant.height {
+        0 if variant.is_source => Some(u64::MAX),
+        0 => None,
+        height => Some(u64::from(height)),
+    }
+}
+
+fn ranked_video(variants: &[Variant]) -> impl Fn(&Variant) -> Option<u64> {
+    let known_heights = variants.iter().any(|v| !v.audio_only && v.height > 0);
+    move |variant| quality_rank(variant, known_heights)
+}
+
+fn next_quality(
+    variants: &[Variant],
+    current: &Variant,
+    codec: Option<&str>,
+    limit: u64,
+) -> Option<usize> {
+    let rank = ranked_video(variants);
+    let current_rank = rank(current)?;
+    let next = variants
+        .iter()
+        .filter_map(&rank)
+        .filter(|&r| r > current_rank)
+        .min()?;
+    variants
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| rank(v) == Some(next) && v.bandwidth > 0 && v.bandwidth <= limit)
+        .min_by_key(|(_, v)| {
+            (
+                codec.is_some_and(|c| c != v.codec),
+                v.codec != current.codec,
+                v.bandwidth,
+            )
+        })
+        .map(|(index, _)| index)
+}
+
+fn lower_quality(
+    variants: &[Variant],
+    current: &Variant,
+    codec: Option<&str>,
+    limit: u64,
+) -> Option<usize> {
+    let rank = ranked_video(variants);
+    let current_rank = rank(current)?;
+    let lower = variants.iter().enumerate().filter_map(|(index, v)| {
+        let r = rank(v)?;
+        (r < current_rank).then_some((index, v, r))
+    });
+    lower
+        .clone()
+        .filter(|(_, v, _)| v.bandwidth > 0 && v.bandwidth <= limit)
+        .min_by_key(|(_, v, r)| {
+            (
+                std::cmp::Reverse(*r),
+                codec.is_some_and(|c| c != v.codec),
+                v.bandwidth,
+            )
+        })
+        .or_else(|| lower.min_by_key(|(_, v, r)| (*r, v.bandwidth)))
+        .map(|(index, _, _)| index)
+}
+
 fn same_rendition(a: &Variant, b: &Variant) -> bool {
     a.key() == b.key() && a.id == b.id && a.height == b.height && a.codec == b.codec
 }
@@ -786,6 +1096,32 @@ fn same_rendition(a: &Variant, b: &Variant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_and_poll_remain_available_during_native_startup() {
+        let player = HlsPlayer::new(1, egui::Context::default(), &HlsSettings::default()).unwrap();
+        let (finish, rx) = mpsc::channel();
+        player.native.borrow_mut().initializing = Some(rx);
+        player.set_volume(27.).unwrap();
+        player.set_muted(true).unwrap();
+        player.set_paused(true).unwrap();
+        player.set_audio_only(true).unwrap();
+        assert!(player.initializing());
+        assert!(player.position().is_none());
+        assert!(player.take_events().iter().any(|event| matches!(event,
+            PlayerEvent::State(state) if state.volume == 27. && state.muted && state.paused)));
+        assert!(player.audio_only());
+        finish
+            .send(Err(anyhow::anyhow!("startup fixture")))
+            .ok()
+            .unwrap();
+        assert!(player
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::Error(e) if e == "startup fixture")));
+        assert!(!player.initializing());
+        assert!(player.take_events().is_empty());
+    }
 
     #[test]
     fn dvr_nearest_never_selects_an_unavailable_segment() {
@@ -810,6 +1146,252 @@ mod tests {
             bandwidth: 0,
             is_source: false,
             via_proxy: false,
+        }
+    }
+
+    #[test]
+    fn full_hd_proxy_is_an_explicit_live_video_choice() {
+        let low = rendition(720, "H.264");
+        let hd = rendition(1080, "H.264");
+        let idle = Proxy1080::Idle;
+        assert!(!idle.choice(std::slice::from_ref(&low)).unwrap().selected);
+        assert!(idle.choice(&[low.clone(), hd.clone()]).is_none());
+        assert!(idle.choice(&[]).is_none());
+        let mut audio = rendition(0, "");
+        audio.audio_only = true;
+        assert!(idle.choice(&[audio]).is_none());
+        assert!(live_delivery(&hd, true, false) == LiveDelivery::Parallel);
+        assert!(live_delivery(&low, true, false) == LiveDelivery::LowLatency);
+        assert!(live_delivery(&low, false, false) == LiveDelivery::Stable);
+    }
+
+    #[test]
+    fn proxy_hands_buffering_to_player_and_retries_the_same_rendition() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let first = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let backup = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client_for = |server: &TcpListener| {
+            stream::http_client(Some(&format!("http://{}", server.local_addr().unwrap()))).unwrap()
+        };
+        let client = client_for(&first);
+        let mut variant = rendition(1080, "H.264");
+        variant.url = "http://live.invalid/1080/list".into();
+        variant.via_proxy = true;
+        let (tx, result) = mpsc::channel();
+        tx.send(Ok(stream::LiveRoute {
+            client: client.clone(),
+            variant,
+            fallback: Some(client_for(&backup)),
+        }))
+        .ok()
+        .unwrap();
+        let mut choice = Proxy1080::Searching {
+            attempt: 0,
+            tunnel: None,
+            result,
+        };
+        // The CDN has not sent any media yet. The decoder can already start buffering.
+        let (_session, mut feed) = choice
+            .poll(
+                &egui::Context::default(),
+                &client,
+                "test",
+                None,
+                false,
+                None,
+            )
+            .expect("no minimum throughput required")
+            .unwrap();
+        assert!(matches!(choice, Proxy1080::Playing { .. }));
+        let (done, served) = mpsc::channel();
+        std::thread::spawn(move || {
+            let list = "http://live.invalid/1080/list";
+            let media = "http://live.invalid/1080/seg";
+            for (server, url, status, body) in [
+                (&first, list, "403 Forbidden", ""),
+                (
+                    &backup,
+                    list,
+                    "200 OK",
+                    "#EXTM3U\n#EXTINF:2,\nseg\n#EXT-X-ENDLIST\n",
+                ),
+                (&backup, media, "200 OK", "FRAME"),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut headers = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(headers.next().unwrap(), format!("GET {url} HTTP/1.1"));
+                headers.take_while(|h| !h.is_empty()).for_each(drop);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        served.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut bytes = Vec::new();
+        feed.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"FRAME");
+    }
+
+    #[test]
+    #[ignore = "requires packaged libmpv, desktop, Tor and a live channel with proxy-only Full HD"]
+    fn watch_proxy_1080_then_return_to_direct() {
+        watch_proxy_playback(true);
+    }
+
+    #[test]
+    #[ignore = "requires packaged libmpv, desktop, Tor and a live channel with 720p and proxy-only Full HD"]
+    fn buffered_proxy_playback_until_viewer_selects_720p() {
+        watch_proxy_playback(false);
+    }
+
+    fn watch_proxy_playback(require_realtime: bool) {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                null_mut(),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                180,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let login = std::env::var("TWITCH_TEST_CHANNEL").unwrap_or_else(|_| "eslcs".into());
+        let player = HlsPlayer::with_archive(
+            hwnd as isize,
+            egui::Context::default(),
+            &HlsSettings::default(),
+            false,
+        )
+        .unwrap();
+        player.set_muted(true).unwrap();
+        player.open_channel(&login).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(330);
+        let mut previous = None;
+        let mut sample = None;
+        let mut last_position = 0.;
+        let mut last_advance = Instant::now();
+        let mut longest_stall = Duration::ZERO;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for playable Full HD"
+            );
+            unsafe {
+                let mut msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            player.take_events();
+            if previous.is_none() && !player.native.borrow().variants.is_empty() {
+                let choice = player
+                    .proxy_1080_choice()
+                    .expect("Channel already has native 1080p");
+                assert!(!choice.selected);
+                let key = player.native.borrow().state.quality.clone();
+                let (tx, rx) = mpsc::channel();
+                player.native.borrow_mut().proxy_1080 = Proxy1080::Searching {
+                    attempt: 0,
+                    tunnel: None,
+                    result: rx,
+                };
+                tx.send(Err(anyhow::anyhow!("test route unavailable")))
+                    .ok()
+                    .unwrap();
+                player.take_events();
+                assert!(!player.proxy_1080_choice().unwrap().selected);
+                assert_eq!(player.native.borrow().state.quality, key);
+                let (late, rx) = mpsc::channel();
+                player.native.borrow_mut().proxy_1080 = Proxy1080::Searching {
+                    attempt: 0,
+                    tunnel: None,
+                    result: rx,
+                };
+                player.set_quality(&key).unwrap();
+                assert!(late
+                    .send(Err(anyhow::anyhow!("cancelled request")))
+                    .is_err());
+                player.set_quality(PROXY_1080).unwrap();
+                assert_eq!(player.native.borrow().state.quality, key);
+                previous = Some(key);
+            }
+            let s = player.native.borrow();
+            if let Proxy1080::Failed(error) = &s.proxy_1080 {
+                panic!("Proxy: {error}");
+            }
+            if s.state.quality == PROXY_1080 && s.state.playing {
+                if let Some(pos) = s
+                    .player
+                    .as_ref()
+                    .and_then(Player::position)
+                    .filter(|p| *p > 0.)
+                {
+                    let now = Instant::now();
+                    let (height, dropped) = s
+                        .player
+                        .as_ref()
+                        .unwrap()
+                        .decoded_height_and_drops()
+                        .expect("decoded video");
+                    assert_eq!(height, 1080);
+                    let (start, first, initial_drops) = *sample.get_or_insert((now, pos, dropped));
+                    if pos > last_position {
+                        if last_position > 0. {
+                            longest_stall = longest_stall.max(now - last_advance);
+                        }
+                        last_advance = now;
+                        last_position = pos;
+                    }
+                    if now - start >= Duration::from_secs(30) {
+                        longest_stall = longest_stall.max(now - last_advance);
+                        eprintln!("{login} {height}p: {:.1}s presentation in {:.1}s, longest interval without advance {:.2}s, {} dropped frames", pos-first, (now-start).as_secs_f64(), longest_stall.as_secs_f64(), dropped.saturating_sub(initial_drops));
+                        assert!(pos > first + 1., "Full HD never advanced after buffering");
+                        if require_realtime {
+                            assert!(pos - first >= 28. && longest_stall < Duration::from_secs(2));
+                        }
+                        break;
+                    }
+                }
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let selected = if require_realtime {
+            previous.unwrap()
+        } else {
+            player
+                .native
+                .borrow()
+                .variants
+                .iter()
+                .find(|v| v.height == 720)
+                .expect("test channel has a direct 720p rendition")
+                .key()
+                .to_owned()
+        };
+        player.set_quality(&selected).unwrap();
+        assert!(matches!(player.native.borrow().proxy_1080, Proxy1080::Idle));
+        assert_eq!(player.native.borrow().state.quality, selected);
+        assert!(!player.automatic_quality());
+        drop(player);
+        unsafe {
+            DestroyWindow(hwnd);
         }
     }
 
@@ -858,16 +1440,47 @@ mod tests {
             variant.bandwidth = bitrate;
         }
         variants[4].audio_only = true;
-        assert_eq!(quality_within_bandwidth(&variants, None, 3_000_000), 1);
+        let start = live_auto_quality(&variants, Some("HEVC"), None);
+        assert_eq!(start, 2);
+        assert_eq!(live_auto_quality(&variants[..2], None, None), 1);
+        assert_eq!(live_auto_quality(&variants, None, Some(&variants[2])), 2);
         assert_eq!(
-            quality_within_bandwidth(&variants, Some("H.264"), 3_000_000),
-            2
+            next_quality(&variants, &variants[start], None, 100_000_000),
+            Some(1)
         );
         assert_eq!(
-            quality_within_bandwidth(&variants, Some("HEVC"), 400_000),
-            3
+            next_quality(&variants, &variants[start], None, 1_999_999),
+            None
         );
-        assert_eq!(quality_within_bandwidth(&variants, None, 120_000), 3);
+        assert_eq!(
+            next_quality(&variants, &variants[1], None, 8_000_000),
+            Some(0)
+        );
+        assert_eq!(
+            lower_quality(&variants, &variants[0], Some("HEVC"), 1_000_000),
+            Some(2)
+        );
+        assert_eq!(lower_quality(&variants, &variants[2], None, 0), Some(3));
+        assert_eq!(lower_quality(&variants, &variants[3], None, 0), None);
+        variants[0].height = 0;
+        variants[0].is_source = true;
+        assert_eq!(
+            next_quality(&variants, &variants[1], None, 8_000_000),
+            Some(0)
+        );
+        for v in &mut variants {
+            v.height = 0;
+        }
+        let floor = live_auto_quality(&variants, None, None);
+        assert_eq!(floor, 3);
+        assert_eq!(
+            next_quality(&variants, &variants[floor], None, 8_000_000),
+            Some(2)
+        );
+        assert_eq!(
+            lower_quality(&variants, &variants[0], None, 1_000_000),
+            Some(2)
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use url::Url;
@@ -56,17 +56,15 @@ impl EmbedPage {
         let (images, downloads) = mpsc::sync_channel::<(TcpStream, String)>(32);
         let downloads = Arc::new(Mutex::new(downloads));
         let cache = EmoteCache::for_user();
-        let http = reqwest::blocking::Client::builder()
-            .http1_only()
-            .user_agent("StreamPlayer/1.0")
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let emote_client = Arc::new(OnceLock::new());
         let prefer_ipv4 = Arc::new(AtomicBool::new(false));
         for _ in 0..6 {
-            let (downloads, cache, http, stop) =
-                (downloads.clone(), cache.clone(), http.clone(), stop.clone());
+            let (downloads, cache, emote_client, stop) = (
+                downloads.clone(),
+                cache.clone(),
+                emote_client.clone(),
+                stop.clone(),
+            );
             let prefer_ipv4 = prefer_ipv4.clone();
             std::thread::spawn(move || loop {
                 let next = downloads.lock().unwrap().recv();
@@ -77,6 +75,19 @@ impl EmbedPage {
                     break;
                 }
                 let result = cache.raw_image(&url, || {
+                    // A cached image or an empty chat needs no HTTP runtime at startup.
+                    let http = emote_client
+                        .get_or_init(|| {
+                            reqwest::blocking::Client::builder()
+                                .http1_only()
+                                .user_agent("StreamPlayer/1.0")
+                                .connect_timeout(Duration::from_secs(3))
+                                .timeout(Duration::from_secs(5))
+                                .redirect(reqwest::redirect::Policy::none())
+                                .build()
+                        })
+                        .as_ref()
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
                     let ipv4 = url
                         .strip_prefix("https://cdn.7tv.app/")
                         .map(|path| format!("https://ipv4-1.eu.cdn.7tv.app/{path}"));
@@ -87,25 +98,25 @@ impl EmbedPage {
                         } else {
                             (url.as_str(), ipv4)
                         };
-                        return download_emote(&http, first).or_else(|error| {
+                        return download_emote(http, first).or_else(|error| {
                             if error
                                 .downcast_ref::<reqwest::Error>()
                                 .and_then(reqwest::Error::status)
                                 == Some(reqwest::StatusCode::NOT_FOUND)
                             {
                                 if let Some(base) = first.strip_suffix("/1x.webp") {
-                                    return download_emote(&http, &format!("{base}/2x.webp"))
+                                    return download_emote(http, &format!("{base}/2x.webp"))
                                         .or_else(|_| {
-                                            download_emote(&http, &format!("{base}/1x.avif"))
+                                            download_emote(http, &format!("{base}/1x.avif"))
                                         });
                                 }
                             }
-                            let bytes = download_emote(&http, second)?;
+                            let bytes = download_emote(http, second)?;
                             prefer_ipv4.store(!prefer, Ordering::Relaxed);
                             Ok(bytes)
                         });
                     }
-                    download_emote(&http, &url)
+                    download_emote(http, &url)
                 });
                 let _ = match result {
                     Ok((mime, bytes)) => respond(

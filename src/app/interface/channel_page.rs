@@ -610,7 +610,7 @@ impl Desk {
                     &mut self.channel_media.clip_query,
                     &mut self.channel_media.clip_sort,
                 );
-                let category_changed = self.clip_category_picker(ui);
+                let (category_changed, category_rect) = self.clip_category_picker(ui);
                 ui.add_space(2.);
                 let calendar = ui
                     .horizontal_wrapped(|ui| {
@@ -649,7 +649,7 @@ impl Desk {
                             .inner
                     })
                     .inner;
-                self.channel_media.clip_calendar_rect = calendar.rect;
+                self.channel_media.clip_dialog_rect = category_rect.or(calendar.rect);
                 if let Some((dates, period)) = calendar.selection {
                     let filter = ClipFilter::Period(period);
                     self.channel_media.clip_dates = Some(dates);

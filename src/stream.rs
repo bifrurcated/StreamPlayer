@@ -1,3 +1,4 @@
+mod adaptive;
 mod archive;
 pub use archive::Clip as LocalClip;
 mod hls;
@@ -29,8 +30,19 @@ const BANDWIDTH_SAMPLES: usize = 3;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LiveDelivery {
     LowLatency,
+    Adaptive { low_latency: bool },
     Stable,
     Parallel,
+    Proxy1080,
+}
+
+impl LiveDelivery {
+    fn parallel(self) -> bool {
+        matches!(
+            self,
+            Self::Parallel | Self::Proxy1080 | Self::Adaptive { .. }
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -68,7 +80,6 @@ impl Variant {
 pub(crate) struct HlsClient {
     http: Client,
     windows_lookup: bool,
-    source_proxy: Option<Arc<HlsClient>>,
 }
 
 impl std::ops::Deref for HlsClient {
@@ -87,10 +98,13 @@ pub(crate) fn http_client(proxy: Option<&str>) -> Result<HlsClient> {
     if let Some(address) = proxy {
         let address = crate::preferences::live_proxy(address)?
             .context(crate::i18n::text("Пустой адрес прокси HLS"))?;
-        builder = builder.proxy(
-            reqwest::Proxy::all(address)
-                .context(crate::i18n::text("Некорректный HTTP-прокси HLS"))?,
-        );
+        builder = builder
+            .connect_timeout(Duration::from_secs(18))
+            .timeout(Duration::from_secs(35))
+            .proxy(
+                reqwest::Proxy::all(address)
+                    .context(crate::i18n::text("Некорректный HTTP-прокси HLS"))?,
+            );
     }
     // An explicit proxy (including via the environment) owns the entire route.
     // WinHTTP uses Windows proxy settings, not the HTTP(S)_PROXY convention.
@@ -101,7 +115,6 @@ pub(crate) fn http_client(proxy: Option<&str>) -> Result<HlsClient> {
     Ok(HlsClient {
         http: builder.build()?,
         windows_lookup,
-        source_proxy: None,
     })
 }
 
@@ -139,7 +152,7 @@ fn text_response(response: Response) -> Result<String> {
         .context(crate::i18n::text("Недопустимая кодировка плейлиста"))
 }
 
-fn resolve(client: &HlsClient, key: &str, live: bool) -> Result<Vec<Variant>> {
+fn playback_url(client: &HlsClient, key: &str, live: bool) -> Result<Url> {
     anyhow::ensure!(!crate::OFFICIAL_ONLY, "Native HLS disabled in this build");
     if key.is_empty()
         || key.len() > 64
@@ -216,12 +229,32 @@ fn resolve(client: &HlsClient, key: &str, live: bool) -> Result<Vec<Variant>> {
             params.extend_pairs([("nauthsig", signature), ("nauth", value)]);
         }
     }
+    Ok(url)
+}
+
+fn resolve(client: &HlsClient, key: &str, live: bool) -> Result<Vec<Variant>> {
+    master(client, &playback_url(client, key, live)?, live)
+}
+
+fn master(client: &HlsClient, url: &Url, live: bool) -> Result<Vec<Variant>> {
+    master_with_preview(client, url, live, |_| {})
+}
+
+fn master_with_preview(
+    client: &HlsClient,
+    url: &Url,
+    live: bool,
+    preview: impl FnOnce(&[Variant]),
+) -> Result<Vec<Variant>> {
     let response = http(client.get(url.clone()).send())?;
     let base = response.url().clone();
     let primary = hls::variants(&text_response(response)?, &base)?;
-    if live && client.windows_lookup {
+    if live && client.windows_lookup && needs_higher_quality(&primary) {
+        if primary.iter().any(|v| !v.audio_only) {
+            preview(&primary);
+        }
         return Ok(hls::with_higher_qualities(primary, || {
-            let result = windows_master::read(&url).and_then(|body| hls::variants(&body, &url));
+            let result = windows_master::read(url).and_then(|body| hls::variants(&body, url));
             crate::diagnostics::log(json!({"event":"hls-windows-master",
                 "ok": result.is_ok(),
                 "maxHeight": result.as_ref().ok().and_then(|v|v.iter().map(|q|q.height).max()),
@@ -233,46 +266,188 @@ fn resolve(client: &HlsClient, key: &str, live: bool) -> Result<Vec<Variant>> {
 }
 
 pub(crate) fn live_client(options: &crate::preferences::HlsSettings) -> Result<HlsClient> {
-    if !options.proxy_for_source {
-        return http_client(options.proxy.as_deref());
-    }
-    let mut direct = http_client(None)?;
-    direct.source_proxy = options
-        .proxy
-        .as_deref()
-        .map(|proxy| http_client(Some(proxy)))
-        .transpose()?
-        .map(Arc::new);
-    Ok(direct)
+    http_client(if options.proxy_for_source {
+        None
+    } else {
+        options.proxy.as_deref()
+    })
 }
 
-impl HlsClient {
-    pub fn for_variant(&self, variant: &Variant) -> Result<&Self> {
-        if variant.via_proxy {
-            self.source_proxy.as_deref().context(crate::i18n::text(
-                "Укажите прокси для исходного качества HLS",
-            ))
-        } else {
-            Ok(self)
-        }
-    }
+pub(crate) fn needs_higher_quality(variants: &[Variant]) -> bool {
+    !variants
+        .iter()
+        .any(|v| v.height >= 1080 || (v.is_source && v.height == 0))
+}
+
+pub(crate) fn resolve_live_with_preview(
+    client: &HlsClient,
+    login: &str,
+    mut preview: impl FnMut(&[Variant]),
+) -> Result<Vec<Variant>> {
+    crate::network_retry::read(|| {
+        master_with_preview(
+            client,
+            &playback_url(client, login, true)?,
+            true,
+            &mut preview,
+        )
+    })
 }
 
 pub fn resolve_live(client: &HlsClient, login: &str) -> Result<Vec<Variant>> {
-    let direct = resolve(client, login, true)?;
-    let Some(proxy) = &client.source_proxy else {
-        return Ok(direct);
-    };
-    Ok(hls::with_higher_qualities(direct, || {
-        let mut variants = resolve(proxy, login, true)?;
-        for variant in &mut variants {
-            variant.via_proxy = true;
+    crate::network_retry::read(|| resolve(client, login, true))
+}
+
+fn playable_full_hd<T>(
+    mut variants: Vec<Variant>,
+    preferred_codec: Option<&str>,
+    probe: impl Fn(&Variant) -> Result<T>,
+) -> Result<(Variant, T)> {
+    variants.retain(|v| !v.audio_only && v.height == 1080);
+    variants.sort_by_key(|v| {
+        (
+            preferred_codec.is_some_and(|codec| v.codec != codec),
+            if v.bandwidth == 0 {
+                u64::MAX
+            } else {
+                v.bandwidth
+            },
+        )
+    });
+    let mut error = anyhow::anyhow!(
+        "{}",
+        crate::i18n::text("Через прокси нет доступной дорожки 1080p.")
+    );
+    for mut v in variants {
+        match probe(&v) {
+            Ok(route) => {
+                v.via_proxy = true;
+                return Ok((v, route));
+            }
+            Err(cause) if !crate::network_retry::is_timeout(&error) => error = cause,
+            Err(_) => (),
         }
-        Ok(variants)
-    }))
+    }
+    Err(error)
+}
+
+pub(crate) struct LiveRoute {
+    pub client: HlsClient,
+    pub variant: Variant,
+    /// Alternate transport for the same signed rendition, available with bundled Tor.
+    pub fallback: Option<HlsClient>,
+}
+
+pub(crate) fn resolve_proxy_1080(
+    proxy: &HlsClient,
+    normal: Option<&HlsClient>,
+    login: &str,
+    codec: Option<&str>,
+) -> Result<LiveRoute> {
+    let from_master = |client: &HlsClient, signed: &Url| {
+        let found = master(client, signed, true)?;
+        let (variant, (client, fallback)) = playable_full_hd(found, codec, |variant| {
+            full_hd_media_clients(proxy, normal, variant)
+        })?;
+        Ok(LiveRoute {
+            client,
+            variant,
+            fallback,
+        })
+    };
+    // Preserve a timed-out route when an alternate has no Full HD track. The
+    // next attempt can recover that route even if the other one stays restricted.
+    let lookup_error = |first, alternate| {
+        if crate::network_retry::is_timeout(&alternate) {
+            alternate
+        } else {
+            first
+        }
+    };
+    let first = playback_url(proxy, login, true).and_then(|signed| {
+        from_master(proxy, &signed).or_else(|error| match normal {
+            Some(normal) => from_master(normal, &signed).map_err(|e| lookup_error(error, e)),
+            None => Err(error),
+        })
+    });
+    match (first, normal) {
+        (Err(first), Some(normal)) => {
+            // Some exits can serve the master but cannot issue playback tokens.
+            playback_url(normal, login, true)
+                .and_then(|signed| from_master(proxy, &signed))
+                .map_err(|e| lookup_error(first, e))
+        }
+        (result, _) => result,
+    }
+}
+
+fn full_hd_media_clients(
+    proxy: &HlsClient,
+    normal: Option<&HlsClient>,
+    variant: &Variant,
+) -> Result<(HlsClient, Option<HlsClient>)> {
+    let Some(normal) = normal else {
+        probe_media(proxy, variant)?;
+        return Ok((proxy.clone(), None));
+    };
+    let ordinary = probe_media(normal, variant);
+    // A CDN may serve the playlist and first bytes quickly, then throttle the body.
+    // A slow sample ranks the transports; it never disqualifies a playable rendition.
+    let ordinary_rate = ordinary.as_ref().ok().copied();
+    let direct = match ordinary {
+        Ok(rate) if rate >= variant.bandwidth => true,
+        Ok(rate) => probe_media(proxy, variant).map_or(true, |other| rate >= other),
+        Err(direct_error) => {
+            probe_media(proxy, variant).map_err(|proxy_error| {
+                if crate::network_retry::is_timeout(&direct_error) {
+                    direct_error
+                } else {
+                    proxy_error
+                }
+            })?;
+            false
+        }
+    };
+    crate::diagnostics::log(json!({"event":"hls-full-hd-route","ordinaryMedia":direct,
+        "ordinarySampleBps":ordinary_rate,"height":variant.height,"bandwidth":variant.bandwidth}));
+    let (preferred, backup) = if direct {
+        (normal, proxy)
+    } else {
+        (proxy, normal)
+    };
+    Ok((preferred.clone(), Some(backup.clone())))
+}
+
+fn probe_media(client: &HlsClient, variant: &Variant) -> Result<u64> {
+    let response = http(client.get(&variant.url).send())?;
+    let url = response.url().clone();
+    let list = hls::playlist(&text_response(response)?, &url)?;
+    let segment = list
+        .segments
+        .iter()
+        .rev()
+        .find(|segment| !segment.prefetch)
+        .context(crate::i18n::text("Сервер перестал обновлять плейлист"))?;
+    if let Some(init) = &segment.init {
+        fetch_resource(client, init)?.read_exact(&mut [0; 1])?;
+    }
+    let started = Instant::now();
+    let mut body = fetch_resource(client, &segment.resource)?;
+    let mut block = [0; 16 * 1024];
+    let mut received = 0;
+    loop {
+        let n = body.read(&mut block)?;
+        received += n;
+        if n == 0 || received >= 256 * 1024 || started.elapsed() >= Duration::from_secs(2) {
+            break;
+        }
+    }
+    anyhow::ensure!(received > 0, "{}", crate::i18n::text("Пустой сегмент HLS"));
+    Ok((received as f64 * 8. / started.elapsed().as_secs_f64().max(0.001)) as u64)
 }
 pub fn resolve_vod(id: &str) -> Result<Vec<Variant>> {
-    resolve(&http_client(None)?, id, false)
+    let client = http_client(None)?;
+    crate::network_retry::read(|| resolve(&client, id, false))
 }
 
 fn now_ms() -> i64 {
@@ -399,21 +574,22 @@ struct DownloadMonitor {
 }
 
 impl DownloadMonitor {
-    fn finish(&mut self, now: Instant, parallel: bool, success: bool) {
+    fn finish(&mut self, now: Instant, completed_media: bool, success: bool) {
         let Some(mut sample) = self.active.take() else {
             return;
         };
         let elapsed = now.saturating_duration_since(sample.started);
-        if let Some(slow) = sample.slow_bandwidth(now, parallel) {
+        if let Some(slow) = sample.slow_bandwidth(now, completed_media) {
             self.completed_slow = Some(slow);
         }
-        if !parallel {
+        if !completed_media {
+            self.sustained.clear();
             return;
         }
         if !success || sample.reported || elapsed >= sample.duration {
             self.sustained.clear();
             self.late_batches += 1;
-            if self.late_batches == 2 && !sample.reported {
+            if self.late_batches >= 2 && !sample.reported {
                 self.completed_slow = Some(sample.bandwidth(elapsed));
             }
         } else {
@@ -443,6 +619,7 @@ struct Shared {
     edge: AtomicI64,
     status: Mutex<String>,
     download: Mutex<DownloadMonitor>,
+    rendition: Mutex<adaptive::RenditionSwitch>,
 }
 impl Shared {
     fn new(archive: Option<Archive>, delivery: LiveDelivery) -> Self {
@@ -455,16 +632,13 @@ impl Shared {
             finished: AtomicBool::new(false),
             archive_finished: AtomicBool::new(false),
             edge: AtomicI64::new(0),
-            status: Mutex::new("Подключение…".into()),
+            status: Mutex::new(crate::i18n::text("Подключение…").into()),
             download: Mutex::default(),
+            rendition: Mutex::default(),
         }
     }
     fn subscribe(&self) -> Feed {
-        let (tx, rx) = sync_channel(if self.delivery == LiveDelivery::Parallel {
-            512
-        } else {
-            128
-        });
+        let (tx, rx) = sync_channel(if self.delivery.parallel() { 512 } else { 128 });
         let cancel = Arc::new(AtomicBool::new(false));
         let mut subscriber = self.subscriber.lock().unwrap();
         self.resync.store(false, Ordering::Release);
@@ -500,11 +674,11 @@ impl Shared {
         }
     }
 
-    fn download_finished(&self, grouped: bool, success: bool) {
+    fn download_finished(&self, completed_media: bool, success: bool) {
         self.download
             .lock()
             .unwrap()
-            .finish(Instant::now(), grouped, success);
+            .finish(Instant::now(), completed_media, success);
     }
 
     // Only invalidate the reader which saw the rejected bytes; a concurrent
@@ -549,6 +723,24 @@ impl LiveSession {
         archive: bool,
         delivery: LiveDelivery,
     ) -> Result<(Self, Feed)> {
+        Self::start_route(
+            LiveRoute {
+                client,
+                variant,
+                fallback: None,
+            },
+            login,
+            archive,
+            delivery,
+        )
+    }
+
+    pub(crate) fn start_route(
+        route: LiveRoute,
+        login: String,
+        archive: bool,
+        delivery: LiveDelivery,
+    ) -> Result<(Self, Feed)> {
         let archive = if archive { Archive::new().ok() } else { None };
         let shared = Arc::new(Shared::new(archive, delivery));
         let feed = shared.subscribe();
@@ -562,7 +754,7 @@ impl LiveSession {
         }
         let runner = shared.clone();
         thread::spawn(move || {
-            run(client, login, variant, &runner, tx);
+            run(route, login, &runner, tx);
             runner.finished.store(true, Ordering::Release);
             runner.subscriber.lock().unwrap().take();
         });
@@ -571,16 +763,19 @@ impl LiveSession {
     pub fn live(&self) -> Feed {
         self.shared.subscribe()
     }
+    pub(crate) fn delivery(&self) -> LiveDelivery {
+        self.shared.delivery
+    }
     pub fn take_resync(&self) -> bool {
         self.shared.resync.swap(false, Ordering::AcqRel)
     }
     pub fn take_slow_bandwidth(&self) -> Option<u64> {
         let mut monitor = self.shared.download.lock().unwrap();
         monitor.completed_slow.take().or_else(|| {
-            monitor.active.as_mut()?.slow_bandwidth(
-                Instant::now(),
-                self.shared.delivery == LiveDelivery::Parallel,
-            )
+            monitor
+                .active
+                .as_mut()?
+                .slow_bandwidth(Instant::now(), self.shared.delivery.parallel())
         })
     }
     pub fn sustained_bandwidth(&self) -> Option<u64> {
@@ -752,7 +947,7 @@ impl Pump {
             if received == 0 {
                 shared.edge.store(start, Ordering::Release);
                 shared.status(if shared.archive.is_some() {
-                    "В эфире"
+                    crate::i18n::text("В эфире")
                 } else {
                     crate::i18n::text("В эфире · локальная история недоступна")
                 });
@@ -799,7 +994,13 @@ impl Pump {
     ) -> Result<()> {
         shared.download_started(segments.iter().map(|segment| segment.duration).sum());
         let result = if let [segment] = segments {
-            self.segment(client, segment, shared, archive, None)
+            if shared.delivery.parallel() {
+                // Keep small network reads from exhausting the decoder queue during a burst.
+                download_completed(client, &segment.resource, shared)
+                    .and_then(|data| self.segment(client, segment, shared, archive, Some(data)))
+            } else {
+                self.segment(client, segment, shared, archive, None)
+            }
         } else {
             thread::scope(|scope| {
                 let downloads: Vec<_> = segments
@@ -820,7 +1021,7 @@ impl Pump {
                 Ok(())
             })
         };
-        shared.download_finished(segments.len() > 1, result.is_ok());
+        shared.download_finished(segments.iter().all(|s| !s.prefetch), result.is_ok());
         result
     }
 }
@@ -844,12 +1045,26 @@ fn download_completed(client: &Client, resource: &Resource, shared: &Shared) -> 
 }
 
 fn send_live(target: &mut Option<Subscriber>, data: Vec<u8>, shared: &Shared) {
-    if let Some(s) = target.as_ref() {
-        if cancelled(&s.cancel) || s.tx.try_send(data).is_err() {
-            shared.reset_reader(&s.cancel);
-            *target = None;
+    let Some(s) = target.as_ref() else {
+        return;
+    };
+    let mut chunk = data;
+    let start = Instant::now();
+    while !cancelled(&s.cancel) && !cancelled(&shared.stop) {
+        match s.tx.try_send(chunk) {
+            Ok(()) => return,
+            Err(TrySendError::Full(data))
+                if shared.delivery == LiveDelivery::Proxy1080
+                    || (shared.delivery.parallel() && start.elapsed() < Duration::from_secs(2)) =>
+            {
+                chunk = data;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
         }
     }
+    shared.reset_reader(&s.cancel);
+    *target = None;
 }
 
 fn wait(stop: &AtomicBool, ms: u64) {
@@ -884,16 +1099,25 @@ fn next_segment(segments: &[Segment], last: Option<u64>, last_start: Option<i64>
         .unwrap_or(segments.len())
 }
 
-fn run(
-    client: HlsClient,
-    login: String,
-    variant: Variant,
-    shared: &Shared,
-    archive: SyncSender<(Record, Vec<u8>)>,
-) {
-    let mut url = variant.url.clone();
+fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Record, Vec<u8>)>) {
+    let LiveRoute {
+        mut client,
+        mut variant,
+        mut fallback,
+    } = route;
     let mut pump = Pump::new();
-    let parallel = shared.delivery == LiveDelivery::Parallel;
+    if let LiveDelivery::Adaptive { low_latency } = shared.delivery {
+        if pump
+            .start_adaptive(&client, &login, &mut variant, low_latency, shared, &archive)
+            .is_err()
+        {
+            // Continue with the normal retry and adaptive downgrade logic.
+            shared.download.lock().unwrap().completed_slow = Some(0);
+        }
+    }
+    let mut url = variant.url.clone();
+    let adaptive = matches!(shared.delivery, LiveDelivery::Adaptive { .. });
+    let parallel = shared.delivery.parallel();
     let batch = if parallel { PARALLEL_SEGMENTS } else { 1 };
     let mut failures = 0u32;
     let mut progress = Instant::now();
@@ -904,7 +1128,12 @@ fn run(
             let mut list = hls::playlist(&text_response(response)?, &base)?;
             if shared.delivery != LiveDelivery::LowLatency && !list.ended {
                 list.segments.retain(|s| !s.prefetch);
-                if list.segments.len() > 1 {
+                if let LiveDelivery::Adaptive { low_latency } = shared.delivery {
+                    // Keep a small lead for preparing the next rendition at the same program time.
+                    let lag = if low_latency { 1 } else { 2 };
+                    list.segments
+                        .truncate(list.segments.len().saturating_sub(lag).max(1));
+                } else if list.segments.len() > 1 {
                     list.segments.pop();
                 }
             }
@@ -915,9 +1144,16 @@ fn run(
                 bail!("{}", crate::i18n::text("Ожидание сегментов эфира"))
             }
             let mut start = next_segment(&list.segments, pump.last_sequence, pump.last_start);
-            if parallel && pump.last_sequence.is_none() {
+            let missed_window = pump
+                .last_sequence
+                .is_some_and(|n| list.segments[0].sequence > n.saturating_add(1));
+            if parallel && (pump.last_sequence.is_none() || (missed_window && variant.via_proxy)) {
                 // Start behind the edge so several completed segments can fill the cache.
-                start = start.saturating_sub(2 * PARALLEL_SEGMENTS - 1);
+                start = start.saturating_sub(if adaptive {
+                    1
+                } else {
+                    2 * PARALLEL_SEGMENTS - 1
+                });
             }
             let target = list.segments.last().unwrap().duration as u64;
             if start == list.segments.len()
@@ -931,24 +1167,56 @@ fn run(
             }
             let ready = &list.segments[start..];
             let delay = (target / 4).clamp(150, 1000);
-            if parallel
+            // Fixed parallel playback can fill its larger cache in batches.
+            // Adaptive playback consumes each completed segment as it appears.
+            let ready = if !adaptive
+                && parallel
+                && variant.height < 1080
                 && !list.ended
                 && list.segments.len() >= batch
-                && ready.len() < batch
-                && progress.elapsed() < Duration::from_millis(target * batch as u64)
             {
-                return Ok((false, delay));
-            }
-            let ready = if parallel && !list.ended && ready.len() >= batch {
-                &ready[..ready.len() / batch * batch]
+                if ready.len() < batch
+                    && progress.elapsed() < Duration::from_millis(target * batch as u64)
+                {
+                    return Ok((false, delay));
+                }
+                if ready.len() >= batch {
+                    &ready[..ready.len() / batch * batch]
+                } else {
+                    ready
+                }
             } else {
                 ready
+            };
+            let batch = if adaptive && shared.rendition.lock().unwrap().pending() {
+                1
+            } else {
+                batch
             };
             for segments in ready.chunks(batch) {
                 if cancelled(&shared.stop) {
                     return Ok((true, 0));
                 }
+                if adaptive
+                    && pump.switch_if_ready(
+                        &client,
+                        &segments[0],
+                        &mut variant,
+                        shared,
+                        &archive,
+                    )?
+                {
+                    url.clone_from(&variant.url);
+                    progress = Instant::now();
+                    return Ok((false, 0));
+                }
+                let started = Instant::now();
                 pump.batch(&client, segments, shared, &archive)?;
+                if variant.via_proxy {
+                    crate::diagnostics::log(json!({"event":"hls-full-hd-batch",
+                        "segments":segments.len(),"mediaMs":segments.iter().map(|s|s.duration).sum::<i64>(),
+                        "elapsedMs":started.elapsed().as_millis() as u64}));
+                }
                 progress = Instant::now();
             }
             let prefetch = !ready.is_empty() && list.segments.last().unwrap().prefetch;
@@ -965,14 +1233,32 @@ fn run(
             }
             Err(err) => {
                 failures = failures.saturating_add(1);
+                if adaptive {
+                    let mut monitor = shared.download.lock().unwrap();
+                    monitor.sustained.clear();
+                    if failures >= 2 {
+                        monitor.completed_slow.get_or_insert(0);
+                    }
+                }
                 shared.status(crate::i18n::format(
                     "Переподключение · {0}",
                     &[err.to_string()],
                 ));
                 pump.last_sender = None;
+                if let Some(alternate) = &mut fallback {
+                    std::mem::swap(&mut client, alternate);
+                    crate::diagnostics::log(
+                        json!({"event":"hls-full-hd-media-retry","attempt":failures}),
+                    );
+                    if failures == 1 {
+                        continue;
+                    }
+                }
                 if failures >= 3 && !cancelled(&shared.stop) {
                     if let Ok(variants) = resolve(&client, &login, true) {
-                        if let Some(next) = variants.iter().find(|v| v.key() == variant.key()) {
+                        if let Some(next) = variants.iter().find(|v| {
+                            v.key() == variant.key() && (!variant.via_proxy || v.height == 1080)
+                        }) {
                             url.clone_from(&next.url);
                         } else {
                             shared.status(crate::i18n::format(
@@ -1038,6 +1324,29 @@ mod tests {
         assert_eq!(record(9, 500_000), None);
     }
 
+    #[test]
+    fn individual_complete_segments_measure_capacity_and_a_prefetch_breaks_the_streak() {
+        let now = Instant::now();
+        let mut monitor = DownloadMonitor::default();
+        for (complete, expected) in [
+            (true, None),
+            (true, None),
+            (false, None),
+            (true, None),
+            (true, None),
+            (true, Some(3_200_000)),
+        ] {
+            monitor.active = Some(SegmentDownload {
+                started: now,
+                duration: Duration::from_secs(2),
+                bytes: 250_000,
+                reported: false,
+            });
+            monitor.finish(now + Duration::from_millis(500), complete, true);
+            assert_eq!(monitor.sustained_bandwidth(), expected);
+        }
+    }
+
     fn request_line(socket: &std::net::TcpStream) -> String {
         let mut lines = BufReader::new(socket).lines();
         let request = lines.next().unwrap().unwrap();
@@ -1047,6 +1356,49 @@ mod tests {
             }
         }
         request
+    }
+
+    #[test]
+    fn adaptive_start_keeps_a_slow_working_request_and_reuses_its_first_segment() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            for (path, body) in [
+                ("/live", "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:2,\na\n#EXTINF:2,\nb\n#EXTINF:2,\nc\n#EXT-X-TWITCH-PREFETCH:later\n"),
+                ("/init", "init"),
+                ("/a", "first"),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                assert_eq!(request_line(&socket), format!("GET {path} HTTP/1.1"));
+                if path == "/a" {
+                    thread::sleep(Duration::from_millis(2200));
+                }
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client = HlsClient {
+            http: Client::builder().no_proxy().build().unwrap(),
+            windows_lookup: false,
+        };
+        let mut variant = hls::variants(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\nlive",
+            &Url::parse(&base).unwrap(),
+        )
+        .unwrap()
+        .remove(0);
+        let shared = Shared::new(None, LiveDelivery::Adaptive { low_latency: true });
+        let mut reader = shared.subscribe();
+        let (archive, _rx) = sync_channel(1);
+        let mut pump = Pump::new();
+        // The invalid login makes the backup fail locally. The original CDN
+        // still completes after the deadline for starting the second attempt.
+        pump.start_adaptive(&client, "-", &mut variant, true, &shared, &archive)
+            .unwrap();
+        let mut data = [0u8; 9];
+        reader.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"initfirst");
+        assert_eq!(pump.last_sequence, Some(0));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1186,6 +1538,32 @@ mod tests {
     }
 
     #[test]
+    fn proxy_full_hd_keeps_queued_media_when_the_decoder_temporarily_stops_reading() {
+        let shared = Shared::new(None, LiveDelivery::Proxy1080);
+        let mut feed = shared.subscribe();
+        let mut sender = shared.subscriber.lock().unwrap().clone();
+        let tx = &sender.as_ref().unwrap().tx;
+        while tx.try_send(vec![1]).is_ok() {}
+        let (done, result) = channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                send_live(&mut sender, vec![2], &shared);
+                done.send(sender.is_some()).unwrap();
+            });
+            // Ordinary parallel playback discards the old reader after two seconds.
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(2200)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            let mut byte = [0];
+            feed.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [1]);
+            assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+        assert!(!shared.resync.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn overflowing_reader_is_closed_before_next_segment() {
         let shared = Shared::new(None, LiveDelivery::LowLatency);
         let mut stuck = shared.subscribe();
@@ -1205,6 +1583,64 @@ mod tests {
         let mut buf = [0; 4];
         fresh.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"init");
+    }
+
+    #[test]
+    fn proxy_choice_requires_an_exact_full_hd_video() {
+        let url = Url::parse("https://example.test/master").unwrap();
+        let mut found=hls::variants("#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nlow\n#EXT-X-STREAM-INF:RESOLUTION=2560x1440\nhigh", &url).unwrap();
+        assert!(playable_full_hd(found.clone(), None, |_| Ok(())).is_err());
+        let mut hd = found[0].clone();
+        hd.height = 1080;
+        hd.bandwidth = 6_000_000;
+        hd.codec = "H.264";
+        found.push(hd.clone());
+        hd.codec = "HEVC";
+        hd.bandwidth = 4_000_000;
+        found.push(hd);
+        assert_eq!(
+            playable_full_hd(found.clone(), None, |_| Ok(()))
+                .unwrap()
+                .0
+                .codec,
+            "HEVC"
+        );
+        assert_eq!(
+            playable_full_hd(found.clone(), Some("H.264"), |_| Ok(()))
+                .unwrap()
+                .0
+                .height,
+            1080
+        );
+        let (fallback, ()) = playable_full_hd(found, None, |v| {
+            anyhow::ensure!(v.codec == "H.264", "unreachable CDN");
+            Ok(())
+        })
+        .unwrap();
+        assert!(fallback.via_proxy);
+        assert_eq!(fallback.codec, "H.264");
+    }
+
+    #[test]
+    #[ignore = "requires the bundled Tor runtime, network access, and a live Twitch channel"]
+    fn public_live_media_through_builtin_proxy() {
+        use crate::telegram::web_proxy::{Status, WebProxy};
+        let login =
+            std::env::var("TWITCH_TEST_CHANNEL").unwrap_or_else(|_| "twitchplayspokemon".into());
+        let route = WebProxy::for_twitch(&eframe::egui::Context::default()).unwrap();
+        let timeout = Instant::now() + Duration::from_secs(330);
+        let proxy = loop {
+            match route.status() {
+                Status::Ready(address) => break address,
+                Status::Failed => panic!("Bundled transport could not connect"),
+                Status::Connecting { .. } => assert!(Instant::now() < timeout),
+            }
+            thread::sleep(Duration::from_millis(250));
+        };
+        let client = http_client(Some(&proxy)).unwrap();
+        let direct = http_client(None).unwrap();
+        let best = resolve_proxy_1080(&client, Some(&direct), &login, None).unwrap();
+        eprintln!("{login}: {}", best.variant.label());
     }
 
     #[test]
@@ -1355,39 +1791,4 @@ mod tests {
         rewind.read_to_end(&mut replay).unwrap();
         assert_eq!(replay, b"INITABCDEF");
     }
-}
-#[test]
-fn source_proxy_routes_only_the_added_high_resolution() {
-    let client = live_client(&crate::preferences::HlsSettings {
-        proxy: Some("http://127.0.0.1:8080".into()),
-        proxy_for_source: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let url = Url::parse("https://example.test/master.m3u8").unwrap();
-    let direct = hls::variants(
-        "#EXTM3U\n#EXT-X-STREAM-INF:VIDEO=chunked,RESOLUTION=1280x720\n720.m3u8",
-        &url,
-    )
-    .unwrap();
-    let variants = hls::with_higher_qualities(direct, || {
-        let mut extra = hls::variants(
-            "#EXTM3U\n#EXT-X-STREAM-INF:VIDEO=chunked,RESOLUTION=1920x1080\n1080.m3u8",
-            &url,
-        )?;
-        extra[0].via_proxy = true;
-        Ok(extra)
-    });
-    assert_eq!(
-        variants.iter().map(|v| v.height).collect::<Vec<_>>(),
-        [1080, 720]
-    );
-    assert!(std::ptr::eq(
-        client.for_variant(&variants[0]).unwrap(),
-        client.source_proxy.as_deref().unwrap()
-    ));
-    assert!(std::ptr::eq(
-        client.for_variant(&variants[1]).unwrap(),
-        &client
-    ));
 }

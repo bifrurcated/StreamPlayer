@@ -31,6 +31,7 @@ pub struct Services {
     artwork_http: Client,
     session: Arc<Mutex<Option<auth::Session>>>,
     session_file: PathBuf,
+    refresh_lock: Arc<Mutex<()>>,
     restore_error: Arc<Mutex<Option<String>>>,
     helix_root: Arc<str>,
 }
@@ -85,6 +86,7 @@ impl Services {
             http,
             artwork_http,
             session: Arc::new(Mutex::new(session)),
+            refresh_lock: Arc::default(),
             session_file,
             restore_error: Arc::new(Mutex::new(restore_error)),
             helix_root: "https://api.twitch.tv/helix".into(),
@@ -100,18 +102,25 @@ impl Services {
     ) -> Result<Value> {
         for attempt in 0..2 {
             let session = self.credentials()?;
-            let mut request = self
-                .http
-                .request(method.clone(), format!("{}/{path}", self.helix_root))
-                .header("Client-Id", &session.client_id)
-                .bearer_auth(&session.access)
-                .query(query);
-            if let Some(body) = body {
-                request = request.json(body);
-            }
-            let response = request
-                .send()
-                .context(crate::i18n::text("Нет связи с Twitch"))?;
+            let send = || {
+                let mut request = self
+                    .http
+                    .request(method.clone(), format!("{}/{path}", self.helix_root))
+                    .header("Client-Id", &session.client_id)
+                    .bearer_auth(&session.access)
+                    .query(query);
+                if let Some(body) = body {
+                    request = request.json(body);
+                }
+                request
+                    .send()
+                    .context(crate::i18n::text("Нет связи с Twitch"))
+            };
+            let response = if method == Method::GET {
+                crate::network_retry::read(send)
+            } else {
+                send()
+            }?;
             if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 self.refresh_if_current(&session.access)?;
                 continue;

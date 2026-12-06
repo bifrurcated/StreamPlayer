@@ -141,16 +141,17 @@ impl Services {
     }
 
     pub(super) fn twitch_graphql(&self, query: &str, variables: Value) -> Result<Value> {
-        let result: Value = self
-            .http
-            .post("https://gql.twitch.tv/gql")
-            .header("Client-ID", PLAYER_CLIENT)
-            .json(&json!({"query":query, "variables":variables}))
-            .send()
-            .context(crate::i18n::text("Нет связи с каталогом Twitch"))?
-            .error_for_status()?
-            .json()
-            .context(crate::i18n::text("Twitch вернул нечитаемый ответ каталога"))?;
+        let result: Value = crate::network_retry::read(|| {
+            self.http
+                .post("https://gql.twitch.tv/gql")
+                .header("Client-ID", PLAYER_CLIENT)
+                .json(&json!({"query":query, "variables":variables}))
+                .send()
+                .context(crate::i18n::text("Нет связи с каталогом Twitch"))?
+                .error_for_status()?
+                .json()
+                .context(crate::i18n::text("Twitch вернул нечитаемый ответ каталога"))
+        })?;
         ensure!(
             result["errors"].as_array().is_none_or(Vec::is_empty),
             "{}",

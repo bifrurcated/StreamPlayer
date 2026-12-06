@@ -311,34 +311,53 @@ impl Services {
 
     // Twitch can rotate a refresh token. Only one worker may exchange it at a time.
     pub(super) fn refresh_if_current(&self, previous: &str) -> Result<Session> {
+        self.refresh_at(previous, TOKEN_URL)
+    }
+
+    fn refresh_at(&self, previous: &str, endpoint: &str) -> Result<Session> {
+        // Serialize token exchanges without blocking the window's account reads.
+        let _exchange = self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self
+            .lock_session()
+            .clone()
+            .context(crate::i18n::text("Войдите в аккаунт Twitch"))?;
+        if snapshot.access != previous {
+            return Ok(snapshot);
+        }
+        let response = self
+            .http
+            .post(endpoint)
+            .form(&[
+                ("client_id", snapshot.client_id.as_str()),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", snapshot.refresh.as_str()),
+            ])
+            .send()?;
+        let grant: Option<Grant> = if matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED
+        ) {
+            None
+        } else {
+            Some(response.error_for_status()?.json()?)
+        };
+
         let mut lock = self.lock_session();
         let session = lock
             .as_mut()
+            .filter(|s| s.user_id == snapshot.user_id)
             .context(crate::i18n::text("Войдите в аккаунт Twitch"))?;
         if session.access != previous {
             return Ok(session.clone());
         }
-        let response = self
-            .http
-            .post(TOKEN_URL)
-            .form(&[
-                ("client_id", session.client_id.as_str()),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", session.refresh.as_str()),
-            ])
-            .send()?;
-        if matches!(
-            response.status(),
-            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED
-        ) {
+        let Some(grant) = grant else {
             remove_session(&self.session_file)?;
             *lock = None;
             bail!(
                 "{}",
                 crate::i18n::text("Сеанс Twitch завершён. Войдите снова")
             );
-        }
-        let grant: Grant = response.error_for_status()?.json()?;
+        };
         session.access = grant.access_token;
         if let Some(refresh) = grant.refresh_token {
             session.refresh = refresh;
@@ -471,6 +490,55 @@ mod tests {
         assert_eq!(session.linked_web_profile(), None);
     }
     use super::*;
+    #[test]
+    fn stalled_refresh_leaves_the_ui_responsive_and_preserves_a_replaced_session() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            sync::mpsc,
+            thread,
+        };
+
+        let service = Services::for_test();
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "access":"old", "refresh":"r", "client_id":"app", "expires_at":1,
+            "user_id":"42", "login":"tester", "scopes":["user:read:follows"]
+        }))
+        .unwrap();
+        *service.lock_session() = Some(session);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let (received, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert!(BufReader::new(&socket)
+                .lines()
+                .next()
+                .unwrap()
+                .unwrap()
+                .starts_with("POST /token "));
+            received.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(4)).unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let worker = service.clone();
+        let refresh = thread::spawn(move || worker.refresh_at("old", &url));
+        waiting.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(
+            service.session.try_lock().is_ok(),
+            "window would block while Twitch responds"
+        );
+        assert!(service.can_read_follows());
+        service.lock_session().as_mut().unwrap().access = "replacement".into();
+        release.send(()).unwrap();
+        assert_eq!(refresh.join().unwrap().unwrap().access, "replacement");
+        server.join().unwrap();
+    }
     #[test]
     fn legacy_login_uses_guest_video_until_activation() {
         let old = serde_json::json!({"access":"a","refresh":"r","client_id":"c","expires_at":1,"login":"name","user_id":"1"});

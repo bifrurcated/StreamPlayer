@@ -411,6 +411,7 @@ fn clip_snapshot_end(now: OffsetDateTime) -> OffsetDateTime {
 
 #[derive(Default)]
 pub(super) struct ClipCategoryPicker {
+    pub open: bool,
     pub selected: Option<crate::services::discovery::CategoryCard>,
     pub query: String,
     pub options: browse::Cards<crate::services::discovery::CategoryCard>,
@@ -433,7 +434,7 @@ pub(super) struct ChannelMedia {
     pub clip_category: ClipCategoryPicker,
     pub clip_visible: usize,
     pub clip_dates: Option<ClipDates>,
-    pub clip_calendar_rect: Option<egui::Rect>,
+    pub clip_dialog_rect: Option<egui::Rect>,
     pub clips: BTreeMap<ClipFilter, ClipFeed>,
     pub oldest_clips: OldestClips,
     pub week: Option<time::Date>,
@@ -458,7 +459,7 @@ impl Default for ChannelMedia {
             clip_category: Default::default(),
             clip_visible: 24,
             clip_dates: None,
-            clip_calendar_rect: None,
+            clip_dialog_rect: None,
             clips: BTreeMap::new(),
             oldest_clips: OldestClips::default(),
             week: None,

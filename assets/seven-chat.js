@@ -176,7 +176,15 @@
       // A sign-in prompt or a channel restriction is also a usable response.
       const surface = document.querySelector("[data-a-target='chat-input'],[data-a-target='chat-scroller'],.chat-scrollable-area__message-container,[role='log']");
       const room = Boolean(surface?.getClientRects().length);
-      if (room || document.body?.innerText.trim()) tell("chat-present", {room});
+      const timeout = /\b(?:operation timed out|connection timed out|ERR_(?:CONNECTION_)?TIMED_OUT)\b/i;
+      // An error page also has text. Only inspect the whole document when no
+      // chat surface or message list exists, so viewers cannot trigger a reload.
+      const pageText = !room ? document.body?.innerText.trim() : "";
+      const notice = [...document.querySelectorAll("[role='alert'],[data-a-target='chat-room-status']")]
+        .some(node => node.getClientRects().length && !node.closest(lines + ",[role='log'],[contenteditable]") &&
+          !node.querySelector(lines) && timeout.test(node.innerText));
+      if (notice || (pageText && !document.querySelector(lines) && timeout.test(pageText))) tell("chat-connect-timeout");
+      else if (room || pageText) tell("chat-present", {room});
       return;
     }
     if (data.type === "use-desk-login") {

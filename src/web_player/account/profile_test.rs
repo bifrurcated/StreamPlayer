@@ -394,7 +394,7 @@ fn telegram_web_sign_in_through_bundled_proxy() {
     let proxy = WebProxy::start(None, Default::default()).unwrap();
     let mut address = String::new();
     pump_for(Duration::from_secs(290), || match proxy.status() {
-        Status::Connecting(_) => false,
+        Status::Connecting { .. } => false,
         Status::Failed => panic!("Telegram proxy failed"),
         Status::Ready(s) => {
             address = s;

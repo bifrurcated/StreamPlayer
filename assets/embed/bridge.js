@@ -297,7 +297,10 @@
     }
     const frame = chat.querySelector("iframe");
     if (!frame || source !== frame.contentWindow || origin !== "https://www.twitch.tv" || data?.channel !== frame.dataset.channel) return;
+    if (data.type === "chat-connect-timeout") scheduleChatRetry(frame);
     if (data.type === "chat-present" && !chat.hidden && !document.hidden) {
+      clearTimeout(chatRetryTimer);
+      chatRetryTimer = undefined;
       receivedChat = true;
       finishChatLoading(frame);
     }
@@ -341,12 +344,26 @@
   }
 
   let chatTimer;
+  let chatRetryTimer;
   let receivedChat = false;
   let retries = 0;
-  // Count foreground observations, so sleep or a minimized player cannot
-  // consume the grace period. Replenish the budget after stable responses.
+  function scheduleChatRetry(frame) {
+    if (chatRetryTimer !== undefined || chat.hidden || document.hidden || frame !== chat.querySelector("iframe")) return;
+    const delay = 1000 * 2 ** Math.min(retries, 5);
+    chatRetryTimer = setTimeout(() => {
+      chatRetryTimer = undefined;
+      if (chat.hidden || document.hidden || frame !== chat.querySelector("iframe")) return;
+      retries = Math.min(retries + 1, 5);
+      showChat(true, true);
+    }, delay);
+  }
+
+  // Count only foreground observations. A stalled or failed navigation may
+  // never run the script inside the frame, so it also needs a heartbeat.
   function watchChat(frame) {
     clearInterval(chatTimer);
+    clearTimeout(chatRetryTimer);
+    chatRetryTimer = undefined;
     receivedChat = false;
     if (!frame || chat.hidden || document.hidden) return;
     let missed = 0;
@@ -358,11 +375,7 @@
         if (++healthy >= 6) retries = 0;
       } else {
         healthy = 0;
-        if (++missed >= 9 * (2 ** retries) && retries < 2) {
-          retries++;
-          showChat(true, true);
-          return;
-        }
+        if (++missed >= 9) scheduleChatRetry(frame);
       }
       receivedChat = false;
       toChat("chat-probe", {});
@@ -389,6 +402,8 @@
       return;
     }
     clearInterval(chatTimer);
+    clearTimeout(chatRetryTimer);
+    chatRetryTimer = undefined;
     if (current?.dataset.channel !== channel) retries = 0;
     enhanced = false;
     pendingUse = undefined;
@@ -413,6 +428,7 @@
     chat.dataset.loading = "";
     chatLoading.hidden = false;
     frame.addEventListener("load", () => finishChatLoading(frame), {once:true});
+    frame.addEventListener("error", () => scheduleChatRetry(frame), {once:true});
     frame.src = url.href;
     chat.append(frame);
     watchChat(frame);

@@ -171,7 +171,7 @@ impl Desk {
             false,
         )?);
         window.attach(&player, self.prefs.minimize);
-        player.set_volume(self.volume)?;
+        player.set_volume(self.prefs.volume)?;
         player.set_muted(true)?;
         player.open_channel(&channel)?;
         self.multistream.tiles.push(Tile {
@@ -191,7 +191,7 @@ impl Desk {
         }
         if let Some(index) = next {
             let p = self.grid_player(index)?;
-            p.set_volume(self.volume)?;
+            p.set_volume(self.prefs.volume)?;
             p.set_muted(false)?;
             self.multistream.audible = Some(index);
         }

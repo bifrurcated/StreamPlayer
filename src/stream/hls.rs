@@ -201,7 +201,7 @@ pub(super) fn with_higher_qualities(
     alternate: impl FnOnce() -> Result<Vec<Variant>>,
 ) -> Vec<Variant> {
     let ceiling = primary.iter().map(|v| v.height).max().unwrap_or_default();
-    if ceiling >= 1080 || primary.iter().any(|v| v.is_source && v.height == 0) {
+    if !super::needs_higher_quality(&primary) {
         return primary;
     }
     let Ok(mut extra) = alternate() else {

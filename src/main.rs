@@ -8,6 +8,7 @@ mod edge_login;
 mod embed_page;
 mod i18n;
 mod native;
+mod network_retry;
 mod playback;
 mod player;
 mod preferences;
@@ -15,6 +16,7 @@ mod services;
 mod stream;
 mod telegram;
 mod twitch_page;
+mod updater;
 mod web_player;
 
 use eframe::egui;

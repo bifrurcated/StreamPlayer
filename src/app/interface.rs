@@ -882,6 +882,15 @@ impl Desk {
                     };
                     self.browse.popup = false;
                 }
+                if self.updater.available()
+                    && right
+                        .button("⬇")
+                        .on_hover_text(crate::i18n::text("Скачать обновление"))
+                        .clicked()
+                {
+                    self.page = Page::Settings;
+                    self.browse.popup = false;
+                }
                 if icon_button(
                     &mut right,
                     Icon::Language,
@@ -1271,12 +1280,14 @@ impl Desk {
                     self.report(r);
                 }
             }
-            if volume_control(ui, &mut self.volume, crate::player::HLS_MAX_VOLUME, 66.)
+            let mut volume = self.prefs.volume;
+            if volume_control(ui, &mut volume, crate::player::HLS_MAX_VOLUME, 66.)
                 .on_hover_text(crate::i18n::text("Громкость HLS до 300%"))
                 .changed()
             {
+                self.remember_volume(volume);
                 if let Some(p) = &self.player {
-                    let r = p.set_volume(self.volume);
+                    let r = p.set_volume(volume);
                     self.report(r);
                 }
             }
@@ -1531,6 +1542,24 @@ impl Desk {
         }
         ui.add_space(8.);
 
+        if !crate::OFFICIAL_ONLY {
+            inset(PANEL, 16).corner_radius(10).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong(concat!("Stream Player · v", env!("CARGO_PKG_VERSION")));
+                if ui
+                    .checkbox(
+                        &mut self.prefs.check_updates,
+                        crate::i18n::text("Проверять обновления при запуске"),
+                    )
+                    .changed()
+                {
+                    let result = self.prefs.save();
+                    self.report(result);
+                }
+                self.updater.show(ui);
+            });
+            ui.add_space(8.);
+        }
         inset(PANEL, 16).corner_radius(10).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
@@ -1622,7 +1651,7 @@ impl Desk {
                 self.report(result);
             }
             if !self.channel_login.is_empty() && self.web_profile.is_some() {
-                if let Ok(page) = self.selected_twitch_page(self.position()) {
+                if let Ok(page) = self.selected_twitch_page() {
                     if ui
                         .link(crate::i18n::text("Открыть страницу в приложении"))
                         .clicked()
@@ -1638,10 +1667,14 @@ impl Desk {
             ui.add_space(8.);
             inset(PANEL, 16).corner_radius(10).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new(crate::i18n::text("HTTP-прокси HLS")).size(18.).strong());
+                ui.label(
+                    RichText::new(crate::i18n::text("HTTP-прокси HLS"))
+                        .size(18.)
+                        .strong(),
+                );
                 ui.checkbox(
                     &mut self.proxy_for_source,
-                    crate::i18n::text("Использовать прокси, если Twitch не отдаёт 1080p"),
+                    crate::i18n::text("Использовать указанный прокси только для 1080p Proxy"),
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
@@ -1650,7 +1683,10 @@ impl Desk {
                             .margin(egui::vec2(10., 7.))
                             .desired_width(ui.available_width().min(260.)),
                     );
-                    if ui.add(panel_button(crate::i18n::text("Применить"), true)).clicked() {
+                    if ui
+                        .add(panel_button(crate::i18n::text("Применить"), true))
+                        .clicked()
+                    {
                         self.proxy_feedback = match self.save_live_proxy() {
                             Ok(()) => crate::i18n::text("Маршрут сохранён").into(),
                             Err(error) => format!("{error:#}"),
@@ -1660,7 +1696,7 @@ impl Desk {
                 secondary(
                     ui,
                     if self.proxy_for_source {
-                        crate::i18n::text("Прокси используется для проверки и воспроизведения более высоких качеств.")
+                        crate::i18n::text("Без адреса прокси используется встроенный Tor.")
                     } else {
                         crate::i18n::text("Заполните адрес, чтобы направить HLS-эфир через прокси.")
                     },
@@ -2046,7 +2082,11 @@ impl eframe::App for Desk {
         {
             self.player_settings = None;
         }
+        self.updater.poll();
         self.poll();
+        if self.volume_save_at.is_some_and(|at| Instant::now() >= at) {
+            self.flush_volume();
+        }
         if self.page != Page::Watch || self.multistream.active || self.window.is_minimized() {
             self.watch_arrow_scroll = WatchArrowScroll::default();
         }
@@ -2293,8 +2333,8 @@ impl eframe::App for Desk {
             let result = player.set_watch_arrow_keys(watch_arrow_keys);
             self.report(result);
         }
-        let calendar = (self.page == Page::Channel && self.channel_tab == ChannelTab::Clips)
-            .then_some(self.channel_media.clip_calendar_rect)
+        let clip_dialog = (self.page == Page::Channel && self.channel_tab == ChannelTab::Clips)
+            .then_some(self.channel_media.clip_dialog_rect)
             .flatten();
         let clip = (
             video_clip,
@@ -2303,7 +2343,7 @@ impl eframe::App for Desk {
                 if login_open {
                     None
                 } else {
-                    settings.or(calendar)
+                    settings.or(clip_dialog)
                 },
             ],
         );

@@ -22,6 +22,15 @@ pub enum Engine {
     Hls,
 }
 
+impl Engine {
+    pub fn max_volume(self) -> f64 {
+        match self {
+            Self::Web => 100.,
+            Self::Hls => crate::player::HLS_MAX_VOLUME,
+        }
+    }
+}
+
 pub(crate) const DEFAULT_CHAT_WIDTH: f32 = 320.;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +102,11 @@ pub fn live_proxy(input: &str) -> Result<Option<String>> {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub check_updates: bool,
     pub telegram_proxy: String,
     pub language: Option<String>,
     pub engine: Engine,
+    pub volume: f64,
     pub minimize: Minimize,
     pub chat_width: f32,
     pub navigation_expanded: Option<bool>,
@@ -110,7 +121,9 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             telegram_proxy: String::new(),
+            check_updates: true,
             engine: Engine::default(),
+            volume: 80.,
             language: None,
             minimize: Minimize::default(),
             chat_width: DEFAULT_CHAT_WIDTH,
@@ -133,13 +146,17 @@ impl Preferences {
         })
     }
     pub fn load() -> Self {
-        let mut prefs: Self = fs::read(Self::path())
+        Self::load_at(&Self::path())
+    }
+    fn load_at(path: &Path) -> Self {
+        let mut prefs: Self = fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         if crate::OFFICIAL_ONLY {
             prefs.engine = Engine::Web;
         }
+        prefs.volume = prefs.volume.clamp(0., prefs.engine.max_volume());
         prefs
     }
     pub fn save(&self) -> Result<()> {
@@ -205,10 +222,31 @@ mod tests {
         }
     }
     #[test]
+    fn previous_volume_is_loaded_for_the_next_session() {
+        let path = std::env::temp_dir().join(format!("desk-volume-{}.json", rand::random::<u64>()));
+        fs::write(&path, r#"{"engine":"web","theater":true}"#).unwrap();
+        let mut prefs = Preferences::load_at(&path);
+        assert_eq!(prefs.volume, 80.);
+        assert!(prefs.theater);
+        for (engine, value) in [(Engine::Web, 0.), (Engine::Web, 35.), (Engine::Hls, 180.)] {
+            prefs.engine = engine;
+            prefs.volume = value;
+            prefs.save_at(&path).unwrap();
+            let restored = Preferences::load_at(&path);
+            assert_eq!(restored.volume, value.min(restored.engine.max_volume()));
+        }
+        prefs.engine = Engine::Web;
+        prefs.save_at(&path).unwrap();
+        assert_eq!(Preferences::load_at(&path).volume, 100.);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn minimize_policy_survives_relaunch() {
         let p = std::env::temp_dir().join(format!("desk-pref-{}.json", rand::random::<u64>()));
         Preferences::default().save_at(&p).unwrap();
         Preferences {
+            check_updates: false,
             language: Some("es-MX".into()),
             telegram_proxy: "socks5://127.0.0.1:1080".into(),
             navigation_expanded: Some(true),
@@ -217,6 +255,7 @@ mod tests {
             community_emote_use: BTreeMap::from([("emote".into(), 3)]),
             minimize: Minimize::Pause,
             engine: Engine::Hls,
+            volume: 187.,
             chat_width: 425.,
             theater: true,
             hls: HlsSettings {
@@ -235,6 +274,7 @@ mod tests {
         .save_at(&p)
         .unwrap();
         let read: Preferences = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert!(!read.check_updates);
         assert_eq!(read.language.as_deref(), Some("es-MX"));
         assert_eq!(read.telegram_proxy, "socks5://127.0.0.1:1080");
         assert!(serde_json::from_str::<Preferences>("{}")
@@ -242,6 +282,7 @@ mod tests {
             .language
             .is_none());
         assert_eq!(read.engine, Engine::Hls);
+        assert_eq!(read.volume, 187.);
         assert_eq!(read.chat_width, 425.);
         assert_eq!(read.navigation_expanded, Some(true));
         assert_eq!(read.navigation_width, Some(235.));
