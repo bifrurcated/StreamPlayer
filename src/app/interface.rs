@@ -1997,26 +1997,31 @@ impl Desk {
             && self.can_scroll_watch_with_arrows()
     }
 
-    fn can_scroll_watch_with_arrows(&self) -> bool {
-        !self.browse.popup && self.browse.after_login.is_none() && self.player_settings.is_none()
+    pub(super) fn can_scroll_watch_with_arrows(&self) -> bool {
+        !self.browse.popup
+            && self.browse.after_login.is_none()
+            && self.language_picker.is_none()
+            && self.player_settings.is_none()
+    }
+
+    pub(super) fn watch_has_description(&self) -> bool {
+        self.page == Page::Watch
+            && !self.channel_login.is_empty()
+            && !self.multistream.active
+            && !self.fullscreen
+            && !self.prefs.theater
     }
 
     fn watch(&mut self, ui: &mut egui::Ui) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
         let viewport = ui.available_rect_before_wrap();
         let reset_scroll = std::mem::take(&mut self.watch_scroll_to_top);
-        let scroll_channel =
-            !self.channel_login.is_empty() && !self.fullscreen && !self.prefs.theater;
         let scroll_delta = std::mem::take(&mut self.watch_wheel);
-        if !scroll_channel {
+        if !self.watch_has_description() {
             self.watch_arrow_scroll = WatchArrowScroll::default();
             let (video, settings) = self.watch_player(ui, viewport);
             return (video, settings, None);
         }
-        if reset_scroll
-            || !self.can_scroll_watch_with_arrows()
-            || scroll_delta != 0.
-            || ui.input(|input| input.smooth_scroll_delta.y != 0.)
-        {
+        if reset_scroll || !self.can_scroll_watch_with_arrows() {
             self.watch_arrow_scroll = WatchArrowScroll::default();
         } else {
             self.watch_arrow_scroll.add_steps(arrow_steps(
@@ -2510,6 +2515,13 @@ impl eframe::App for Desk {
             }
         }
         self.chat_window.clip_surface(None, native_overlays, scale);
+        if let Some((_, chat)) = &self.live_chat {
+            let scroll_keys = live_chat_area.is_some()
+                && self.watch_has_description()
+                && self.can_scroll_watch_with_arrows();
+            let result = chat.set_watch_keys(scroll_keys);
+            self.report(result);
+        }
         if live_chat_area.is_some() && self.state.web_emotes_dirty {
             if let Some((_, chat)) = &self.live_chat {
                 let sets = Provider::COMMUNITY.into_iter().flat_map(Provider::sets);

@@ -288,7 +288,9 @@
   window.addEventListener("message", ({source, origin, data}) => {
     const videoFrame = document.querySelector("#player iframe");
     if (origin === "https://player.twitch.tv" && videoFrame && source === videoFrame.contentWindow) {
-      if (data?.type === "watch-arrow" && (data.direction === 1 || data.direction === -1)) {
+      if (data?.type === "watch-keys-ready") {
+        syncWatchKeys();
+      } else if (data?.type === "watch-arrow" && (data.direction === 1 || data.direction === -1)) {
         emit("watch-arrow", {direction:data.direction});
       } else if (data?.type === "watch-pause") {
         emit("watch-pause");
@@ -298,7 +300,18 @@
       return;
     }
     const frame = chat.querySelector("iframe");
-    if (!frame || source !== frame.contentWindow || origin !== "https://www.twitch.tv" || data?.channel !== frame.dataset.channel) return;
+    if (!frame || source !== frame.contentWindow || origin !== "https://www.twitch.tv") return;
+    if (data?.type === "watch-keys-ready") {
+      syncWatchKeys();
+      return;
+    }
+    if (data?.type === "watch-arrow") {
+      if (watchKeys && !chat.hidden && (data.direction === 1 || data.direction === -1)) {
+        emit("watch-arrow", {direction:data.direction});
+      }
+      return;
+    }
+    if (data?.channel !== frame.dataset.channel) return;
     if (data.type === "chat-connect-timeout") scheduleChatRetry(frame);
     if (data.type === "chat-present" && !chat.hidden && !document.hidden) {
       clearTimeout(chatRetryTimer);
@@ -441,22 +454,30 @@
 
   const playerArea = document.getElementById("player");
   function syncWatchKeys() {
-    const frame = playerArea.querySelector("iframe");
-    if (frame?.src.startsWith("https://player.twitch.tv/")) {
-      frame.contentWindow?.postMessage({type:"watch-keys", enabled:watchKeys}, "https://player.twitch.tv");
+    const chatOnly = document.body.classList.contains("chat-only");
+    const frame = (chatOnly ? chat : playerArea).querySelector("iframe");
+    const origin = chatOnly ? "https://www.twitch.tv" : "https://player.twitch.tv";
+    if (frame?.src.startsWith(origin + "/")) {
+      frame.contentWindow?.postMessage({type:"watch-keys", enabled:watchKeys}, origin);
     }
   }
 
-  playerArea.addEventListener("load", event => {
+  function syncFrameKeys(event) {
     if (event.target.matches?.("iframe")) syncWatchKeys();
-  }, true);
+  }
+  playerArea.addEventListener("load", syncFrameKeys, true);
+  chat.addEventListener("load", syncFrameKeys, true);
   document.addEventListener("keydown", event => {
+    const chatOnly = document.body.classList.contains("chat-only");
+    const area = chatOnly ? chat : playerArea;
     if (!watchKeys || !event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
-        (!playerArea.contains(event.target) && event.target !== document.body && event.target !== document.documentElement) ||
-        event.target.closest?.("input,textarea,select,[contenteditable],[role=slider],[role=menu],[role=listbox],[role=combobox]")) return;
-    const space = event.key === " ";
-    if (space ? event.target.closest?.("button,a,[role=button],[role=link],[role=checkbox],[role=switch]") :
-        event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        (!area.contains(event.target) && event.target !== document.body && event.target !== document.documentElement) ||
+        event.target.closest?.("input,textarea,select,[contenteditable],[role=textbox],[role=slider],[role=menu],[role=listbox],[role=combobox]")) return;
+    const space = !chatOnly && event.key === " ";
+    const arrow = event.key === "ArrowDown" || event.key === "ArrowUp";
+    if (!space && !arrow) return;
+    if ((chatOnly || space) &&
+        event.target.closest?.("button,a,[role=button],[role=link],[role=checkbox],[role=switch],[role=menuitem]")) return;
     event.preventDefault();
     if (space) {
       if (!event.repeat) emit("watch-pause");
@@ -664,10 +685,10 @@
         if (selection && selection.generation !== data.generation) closePicker();
         selection = { channel, video, generation: data.generation,
           start: Math.max(0, finite(data.start) ?? 0) };
-        watchKeys = data.type === "open" && data.watchKeys === true;
-        syncWatchKeys();
+        watchKeys = data.watchKeys === true;
         document.body.classList.toggle("chat-only", data.type === "open-chat");
         showChat(data.type === "open-chat");
+        syncWatchKeys();
         if (data.type !== "open") return;
         wantPaused = data.paused === true;
         if (finite(data.volume) !== null) volume = Math.min(1, Math.max(0, data.volume));

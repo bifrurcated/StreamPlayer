@@ -585,18 +585,18 @@ impl Host {
             Source::Clip(_) => (None, None),
         };
         if matches!(kind, "watch-wheel" | "watch-arrow" | "watch-pause") {
-            if self.surface == Surface::Player
-                && self.page.bundled()
-                && (channel.is_some() || video.is_some())
-            {
+            let player = self.surface == Surface::Player;
+            if self.page.bundled() && (channel.is_some() || player && video.is_some()) {
                 match kind {
-                    "watch-pause" if self.watch_keys.get() => self.emit(PlayerEvent::WatchPause),
+                    "watch-pause" if player && self.watch_keys.get() => {
+                        self.emit(PlayerEvent::WatchPause);
+                    }
                     "watch-arrow" if self.watch_keys.get() => {
                         if let Some(direction @ (-1 | 1)) = value["direction"].as_i64() {
                             self.emit(PlayerEvent::WatchArrow(direction as i8));
                         }
                     }
-                    "watch-wheel" => {
+                    "watch-wheel" if player => {
                         if let Some(delta) = value["delta"]
                             .as_f64()
                             .filter(|d| d.is_finite() && *d != 0.)

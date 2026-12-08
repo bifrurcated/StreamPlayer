@@ -1184,6 +1184,11 @@ impl Desk {
                     PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
                     PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
                     PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
+                    PlayerEvent::WatchArrow(direction)
+                        if self.watch_has_description() && self.can_scroll_watch_with_arrows() =>
+                    {
+                        self.watch_arrow_scroll.add_steps(i64::from(direction));
+                    }
                     _ => {}
                 }
             }
