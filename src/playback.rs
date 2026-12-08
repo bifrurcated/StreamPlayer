@@ -123,6 +123,8 @@ struct NativeState {
     notify_refresh: bool,
     next_refresh: Instant,
     start: f64,
+    vod_loaded: bool,
+    pending_vod_seek: Option<f64>,
     playback_started: bool,
     user_paused: bool,
     minimize_pause: bool,
@@ -208,6 +210,8 @@ impl NativeState {
             self.live.take();
             self.state.quality = group;
             self.replay_start = None;
+            self.vod_loaded = false;
+            self.state.duration = 0.;
             self.playback_started = false;
             self.state.playing = false;
             self.sync_pause()
@@ -523,6 +527,23 @@ impl NativeState {
         }
         for ev in self.ready_player()?.take_events() {
             match ev {
+                MpvEvent::Loaded if self.channel.is_none() => {
+                    let pending = self.pending_vod_seek.take();
+                    let player = self.ready_player()?;
+                    let duration = player.duration();
+                    let seek_error = pending.and_then(|target| {
+                        player
+                            .seek(duration.map_or(target, |end| target.min(end)))
+                            .err()
+                    });
+                    self.vod_loaded = true;
+                    self.state.duration = duration.unwrap_or_default();
+                    self.changed = true;
+                    if let Some(error) = seek_error {
+                        out.push(PlayerEvent::Notice(format!("{error:#}")));
+                    }
+                }
+                MpvEvent::Loaded => {}
                 MpvEvent::Playing => {
                     self.playback_started = true;
                     if !self.state.paused {
@@ -596,6 +617,8 @@ impl HlsPlayer {
                 notify_refresh: false,
                 next_refresh: Instant::now(),
                 start: 0.,
+                vod_loaded: false,
+                pending_vod_seek: None,
                 playback_started: false,
                 user_paused: false,
                 minimize_pause: false,
@@ -632,6 +655,9 @@ impl HlsPlayer {
         s.proxies = Default::default();
         s.channel = live.then(|| key.to_owned());
         s.start = start;
+        s.vod_loaded = false;
+        s.pending_vod_seek = None;
+        s.state.duration = 0.;
         s.variants.clear();
         s.state.qualities.clear();
         s.state.quality.clear();
@@ -1013,6 +1039,10 @@ impl Playback for HlsPlayer {
             s.start = seconds;
             return Ok(());
         }
+        if !s.vod_loaded && !s.variants.is_empty() {
+            s.pending_vod_seek = Some(seconds);
+            return Ok(());
+        }
         s.ready_player()?.seek(seconds)
     }
     fn take_events(&self) -> Vec<PlayerEvent> {
@@ -1246,6 +1276,24 @@ mod tests {
             .any(|event| matches!(event, PlayerEvent::Error(e) if e == "startup fixture")));
         assert!(!player.initializing());
         assert!(player.take_events().is_empty());
+    }
+
+    #[cfg(not(feature = "official-only"))]
+    #[test]
+    fn recording_seek_keeps_the_latest_target_while_the_native_file_opens() {
+        let player = HlsPlayer::new(1, egui::Context::default(), &HlsSettings::default()).unwrap();
+        let (_manifest, waiting) = mpsc::channel();
+        player.native.borrow_mut().resolving = Some(waiting);
+        player.seek(5.).unwrap();
+        assert_eq!(player.native.borrow().start, 5.);
+
+        let mut state = player.native.borrow_mut();
+        state.resolving = None;
+        state.variants.push(rendition(720, "avc1"));
+        drop(state);
+        player.seek(10.).unwrap();
+        player.seek(15.).unwrap();
+        assert_eq!(player.native.borrow().pending_vod_seek, Some(15.));
     }
 
     #[cfg(not(feature = "official-only"))]

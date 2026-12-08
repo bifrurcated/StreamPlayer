@@ -90,10 +90,18 @@ enum SeekTarget {
 
 fn relative_target(position_ms: i64, seconds: i64, end_ms: i64, live_archive: bool) -> SeekTarget {
     let next = position_ms.saturating_add(seconds.saturating_mul(1000));
-    if seconds > 0 && next >= end_ms && live_archive {
+    if end_ms > 0 && seconds > 0 && next >= end_ms && live_archive {
         SeekTarget::Live
     } else {
-        SeekTarget::Position(next.clamp(0, end_ms))
+        SeekTarget::Position(clamp_recording_position(next, end_ms))
+    }
+}
+
+fn clamp_recording_position(position_ms: i64, end_ms: i64) -> i64 {
+    if end_ms > 0 {
+        position_ms.clamp(0, end_ms)
+    } else {
+        position_ms.max(0)
     }
 }
 
@@ -213,6 +221,7 @@ struct DeskState {
     next_archive_check: Instant,
     rewind_seconds: u64,
     vod: Option<Video>,
+    recording_duration_ms: i64,
     recording_ended: bool,
     paused: bool,
     playing: bool,
@@ -340,6 +349,7 @@ impl Desk {
             next_archive_check: Instant::now(),
             rewind_seconds: 0,
             vod: None,
+            recording_duration_ms: 0,
             recording_ended: false,
             paused: false,
             playing: false,
@@ -476,6 +486,7 @@ impl Desk {
         self.watch_wheel = 0.;
         self.watch_arrow_scroll = Default::default();
         self.state.replay.clear();
+        self.state.recording_duration_ms = 0;
         self.state.seek_storyboard_requested = false;
         self.state.seek_storyboard = None;
         self.state.media_epoch += 1;
@@ -718,6 +729,12 @@ impl Desk {
     }
     fn open_video_at(&mut self, v: Video, start: f64, pause: bool) {
         self.reset_media_state();
+        self.browse.popup = false;
+        self.ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
         self.page = Page::Watch;
         self.state.source = Source::Video(v.id.clone());
         self.state.vod = Some(v);
@@ -745,10 +762,7 @@ impl Desk {
             return Ok(());
         }
         if let Some(vod) = &self.state.vod {
-            let end = duration_ms(vod);
-            if end == 0 {
-                return Ok(());
-            }
+            let end = self.recording_end_ms(vod);
             let current_stream = self
                 .state
                 .channel
@@ -790,7 +804,7 @@ impl Desk {
     }
     fn seek_time(&mut self, target: i64) -> Result<()> {
         if let Some(vod) = &self.state.vod {
-            let target = target.clamp(0, duration_ms(vod));
+            let target = clamp_recording_position(target, self.recording_end_ms(vod));
             self.player
                 .as_ref()
                 .context(crate::i18n::text("Плеер не открыт"))?
@@ -799,6 +813,9 @@ impl Desk {
             self.state.replay.reset(target);
         }
         Ok(())
+    }
+    fn recording_end_ms(&self, video: &Video) -> i64 {
+        duration_ms(video).max(self.state.recording_duration_ms)
     }
     fn toggle_pause(&mut self) -> Result<()> {
         let paused = !self.state.paused;
@@ -1256,6 +1273,14 @@ impl Desk {
                         self.status = e;
                     }
                     PlayerEvent::State(snapshot) => {
+                        if self.prefs.engine == Engine::Hls
+                            && self.state.vod.is_some()
+                            && snapshot.duration.is_finite()
+                        {
+                            let duration = (snapshot.duration * 1000.).round() as i64;
+                            self.state.recording_duration_ms =
+                                self.state.recording_duration_ms.max(duration);
+                        }
                         self.state.paused = snapshot.paused;
                         self.state.playing = snapshot.playing;
                         self.state.quality = snapshot.quality;

@@ -1180,7 +1180,7 @@ impl Desk {
             let (start, end) = (dvr.ranges[0].0, dvr.ranges.last().unwrap().1);
             (start, end, dvr.position.unwrap_or(end))
         } else if let Some(vod) = &self.state.vod {
-            (0, duration_ms(vod), self.state.replay.position_ms)
+            (0, self.recording_end_ms(vod), self.state.replay.position_ms)
         } else {
             ui.add_space(9.);
             return;
@@ -1653,7 +1653,7 @@ impl Desk {
         if !self.state.media_open {
             return None;
         }
-        let recording = self.state.vod.as_ref().is_some_and(|v| v.duration_secs > 0);
+        let recording = self.state.vod.is_some();
         let dvr = native.then(|| self.player.as_ref()?.dvr()).flatten();
         let rewound = dvr.as_ref().is_some_and(|dvr| dvr.position.is_some());
         (recording || dvr.is_some() || self.state.archive_available).then_some(recording || rewound)

@@ -201,6 +201,16 @@ impl Desk {
 mod tests {
     use super::*;
     #[test]
+    fn freshly_published_recording_accepts_seeks_before_its_duration_is_known() {
+        assert_eq!(relative_target(0, 5, 0, true), SeekTarget::Position(5_000));
+        assert_eq!(
+            relative_target(5_000, 5, 0, true),
+            SeekTarget::Position(10_000)
+        );
+        assert_eq!(relative_target(2_000, -5, 0, true), SeekTarget::Position(0));
+    }
+
+    #[test]
     fn repeated_five_second_seeks_use_the_target_while_player_time_still_lags() {
         let mut replay = Replay::default();
         replay.reset(20_000);

@@ -198,6 +198,7 @@ unsafe extern "C" fn open_source(
 }
 
 pub enum PlayerEvent {
+    Loaded,
     Playing,
     Ended,
     Error(String),
@@ -589,6 +590,10 @@ impl Player {
         }
     }
 
+    pub(crate) fn duration(&self) -> Option<f64> {
+        self.number(c"duration").filter(|duration| *duration > 0.)
+    }
+
     fn number(&self, key: &CStr) -> Option<f64> {
         let mut value = 0.0f64;
         let status = unsafe {
@@ -639,6 +644,9 @@ impl Player {
                             _ => (),
                         }
                     }
+                }
+                8 if self.started_entry.is_some() && self.started_entry == self.requested_entry => {
+                    events.push(PlayerEvent::Loaded);
                 }
                 17 => video_changed = true, // VIDEO_RECONFIG
                 // PLAYBACK_RESTART fires when audio/video actually resumes,
@@ -947,6 +955,7 @@ mod tests {
             }
             for event in player.take_events() {
                 match event {
+                    PlayerEvent::Loaded => {}
                     PlayerEvent::Playing => {
                         if !played {
                             for quality in RenderQuality::ALL {
