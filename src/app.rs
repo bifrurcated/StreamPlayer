@@ -105,6 +105,7 @@ enum Event {
         Reply<crate::services::discovery::CategoryPage>,
     ),
     Replay(u64, Reply<crate::services::ReplayPage>),
+    SeekStoryboard(u64, Option<crate::services::Storyboard>),
     FollowRefresh(u64, Reply<crate::services::discovery::CardPage>),
     Browse(
         browse::FeedKind,
@@ -181,6 +182,8 @@ fn channel_input(raw: &str) -> Result<String> {
 
 struct DeskState {
     replay: replay::Replay,
+    seek_storyboard_requested: bool,
+    seek_storyboard: Option<crate::services::Storyboard>,
     channel_epoch: u64,
     media_epoch: u64,
     account_epoch: u64,
@@ -307,6 +310,8 @@ impl Desk {
         let (tx, rx) = mpsc::channel();
         let state = DeskState {
             replay: replay::Replay::default(),
+            seek_storyboard_requested: false,
+            seek_storyboard: None,
             channel_epoch: 0,
             media_epoch: 0,
             account_epoch: 0,
@@ -474,6 +479,8 @@ impl Desk {
         self.watch_wheel = 0.;
         self.watch_arrow_scroll = Default::default();
         self.state.replay.clear();
+        self.state.seek_storyboard_requested = false;
+        self.state.seek_storyboard = None;
         self.state.media_epoch += 1;
         self.state.playing = false;
         self.state.paused = false;
@@ -950,6 +957,9 @@ impl Desk {
                 self.browse.finish_categories(feed, token, result)
             }
             Event::Replay(generation, result) => self.state.replay.receive(generation, result),
+            Event::SeekStoryboard(epoch, board) if self.state.media_epoch == epoch => {
+                self.state.seek_storyboard = board;
+            }
             Event::Channel(id, r) if id == channel => match r {
                 Ok(ch) => {
                     self.state.viewers = ch.viewers;

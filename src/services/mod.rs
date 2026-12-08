@@ -8,6 +8,8 @@ mod catalog;
 pub(crate) mod discovery;
 mod replay;
 pub(crate) use replay::ReplayPage;
+mod storyboard;
+pub(crate) use storyboard::Storyboard;
 mod chat;
 mod emotes;
 

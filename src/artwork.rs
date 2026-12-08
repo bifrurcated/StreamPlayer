@@ -285,6 +285,18 @@ impl Artwork {
         }
     }
 
+    pub(crate) fn paint_region(
+        &mut self,
+        painter: &egui::Painter,
+        url: &str,
+        rect: egui::Rect,
+        uv: egui::Rect,
+    ) {
+        if let Some((texture, _)) = self.texture(painter.ctx(), url) {
+            painter.image(texture, rect, uv, egui::Color32::WHITE);
+        }
+    }
+
     pub fn cover(&mut self, ui: &egui::Ui, url: &str, rect: egui::Rect) -> bool {
         self.cover_rounded(ui, url, rect, 0)
     }

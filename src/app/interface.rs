@@ -38,7 +38,7 @@ fn separate_seek_row(native: bool, inner_width: f32) -> bool {
 }
 
 fn control_bar_height(native: bool, width: f32, seeking: bool) -> f32 {
-    let mut height: f32 = if native { 62. } else { 36. };
+    let mut height: f32 = if native { 74. } else { 36. };
     if compact_controls(native, width - 24.) {
         height += 36.;
     }
@@ -89,11 +89,11 @@ fn web_control_width(width: f32, chat_width: f32, measured_share: Option<f32>) -
 fn narrow_watch_reserves_height_for_navigation_and_playback_rows() {
     for width in [336., 400., 450.] {
         assert!(compact_controls(true, width - 24.) && compact_controls(false, width - 24.));
-        assert_eq!(control_bar_height(true, width, true), 134.);
-        assert_eq!(control_bar_height(true, width, false), 98.);
+        assert_eq!(control_bar_height(true, width, true), 146.);
+        assert_eq!(control_bar_height(true, width, false), 110.);
         assert!(control_bar_height(false, width, true) >= 2. * 32. + 6.);
     }
-    assert_eq!(control_bar_height(true, 850., true), 62.);
+    assert_eq!(control_bar_height(true, 850., true), 74.);
     assert_eq!(control_bar_height(false, 850., true), 36.);
 }
 
@@ -1199,72 +1199,104 @@ impl Desk {
         let dvr = self.player.as_ref().and_then(|p| p.dvr());
         let (start, end, at) = if let Some(dvr) = &dvr {
             let (start, end) = (dvr.ranges[0].0, dvr.ranges.last().unwrap().1);
-            (start, end, dvr.position.unwrap_or(end).clamp(start, end))
-        } else if matches!(self.state.source, Source::Video(_)) {
-            (
-                0,
-                self.state.vod.as_ref().map_or(0, duration_ms),
-                self.state.replay.position_ms,
-            )
+            (start, end, dvr.position.unwrap_or(end))
+        } else if let Some(vod) = &self.state.vod {
+            (0, duration_ms(vod), self.state.replay.position_ms)
         } else {
             ui.add_space(9.);
             return;
         };
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 20.),
-            Sense::click_and_drag(),
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.), Sense::hover());
+        let track = Rect::from_min_max(
+            egui::pos2(rect.left() + 6., rect.bottom() - 14.),
+            egui::pos2(rect.right() - 6., rect.bottom()),
         );
-        let a = rect.left() + 5.;
-        let b = rect.right() - 5.;
-        let y = rect.center().y;
-        let x = |t: i64| {
-            a + (b - a) * ((t - start) as f64 / (end - start).max(1) as f64).clamp(0., 1.) as f32
+        let seekable = end > start && self.state.media_open;
+        let response = ui.interact(
+            track,
+            ui.id().with("seek-track"),
+            if seekable {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            },
+        );
+        let y = track.center().y;
+        let x = |time: i64| {
+            let fraction = (time - start) as f64 / (end - start).max(1) as f64;
+            egui::lerp(track.x_range(), fraction.clamp(0., 1.) as f32)
         };
-        ui.painter().line_segment(
-            [egui::pos2(a, y), egui::pos2(b, y)],
-            Stroke::new(3.0_f32, RIM),
+        let pointer_time = |x: f32| {
+            let fraction = ((x - track.left()) / track.width().max(1.)).clamp(0., 1.);
+            start + ((end - start) as f64 * f64::from(fraction)).round() as i64
+        };
+        if seekable && (response.dragged() || response.drag_stopped() || response.clicked()) {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                self.drag_time = Some(pointer_time(pointer.x) as f64);
+            }
+        }
+        let shown = self
+            .drag_time
+            .map_or(at, |t| t as i64)
+            .clamp(start, end.max(start));
+        let label_y = rect.top() + 8.;
+        let painter = ui.painter();
+        painter.text(
+            egui::pos2(track.left(), label_y),
+            egui::Align2::LEFT_CENTER,
+            clock((shown - start) as f64 / 1000.),
+            FontId::proportional(13.),
+            TEXT,
         );
-        if end <= start {
+        painter.text(
+            egui::pos2(track.right(), label_y),
+            egui::Align2::RIGHT_CENTER,
+            clock((end - start) as f64 / 1000.),
+            FontId::proportional(13.),
+            FAINT,
+        );
+        painter.line_segment(
+            [egui::pos2(track.left(), y), egui::pos2(track.right(), y)],
+            Stroke::new(3_f32, RIM),
+        );
+        if !seekable {
             return;
         }
         if let Some(dvr) = &dvr {
             for &(from, to) in &dvr.ranges {
-                ui.painter().line_segment(
+                painter.line_segment(
                     [egui::pos2(x(from), y), egui::pos2(x(to), y)],
-                    Stroke::new(3_f32, ACCENT),
+                    Stroke::new(3_f32, FAINT),
                 );
+                if from < shown {
+                    painter.line_segment(
+                        [egui::pos2(x(from), y), egui::pos2(x(shown.min(to)), y)],
+                        Stroke::new(3_f32, ACCENT),
+                    );
+                }
             }
         } else {
-            ui.painter().line_segment(
-                [egui::pos2(a, y), egui::pos2(x(at), y)],
+            painter.line_segment(
+                [egui::pos2(track.left(), y), egui::pos2(x(shown), y)],
                 Stroke::new(3_f32, ACCENT),
             );
         }
-        if response.dragged() || response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                self.drag_time = Some(
-                    start as f64
-                        + (end - start) as f64
-                            * f64::from(((pos.x - a) / (b - a).max(1.)).clamp(0., 1.)),
-                );
-            }
-        }
-        let t = self.drag_time.map(|v| v as i64).unwrap_or(at);
-        ui.painter()
-            .circle_filled(egui::pos2(x(t), y), 5., Color32::WHITE);
-        if response.hovered() || response.dragged() {
-            if let Some(p) = ui.ctx().pointer_hover_pos() {
-                let pos =
-                    (end - start) as f64 * f64::from(((p.x - a) / (b - a).max(1.)).clamp(0., 1.));
-                response.clone().on_hover_text(if dvr.is_some() {
-                    let behind = ((end - start) as f64 - pos) / 1000.;
-                    crate::i18n::format("−{0} от эфира", &[clock(behind)])
+        painter.circle_filled(egui::pos2(x(shown), y), 5.5, ACCENT);
+        if (response.hovered() || response.dragged()) && self.watch_shortcuts_allowed() {
+            if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                let target = pointer_time(pointer.x);
+                let label = if let Some(dvr) = &dvr {
+                    let nearest = dvr.nearest(target).unwrap_or(end);
+                    crate::i18n::format("−{0} от эфира", &[clock((end - nearest) as f64 / 1000.)])
                 } else {
-                    clock(pos / 1000.)
-                });
+                    clock(target as f64 / 1000.)
+                };
+                self.paint_seek_preview(ui, rect, x(target), target, end, &label);
             }
         }
         if response.drag_stopped() || response.clicked() {
+            response.surrender_focus();
             if let Some(t) = self.drag_time.take() {
                 let r = if let Some((dvr, player)) = dvr.as_ref().zip(self.player.as_ref()) {
                     if t >= end as f64 - 500. {
@@ -1279,15 +1311,106 @@ impl Desk {
             }
         }
     }
+
+    fn paint_seek_preview(
+        &mut self,
+        ui: &egui::Ui,
+        timeline: Rect,
+        x: f32,
+        at: i64,
+        end: i64,
+        clock_label: &str,
+    ) {
+        if !self.state.seek_storyboard_requested {
+            if let Some(video) = &self.state.vod {
+                self.state.seek_storyboard_requested = true;
+                let epoch = self.state.media_epoch;
+                let id = video.id.clone();
+                let thumbnail = video.thumbnail_url.clone();
+                self.job(move |services| {
+                    Event::SeekStoryboard(
+                        epoch,
+                        services.seek_storyboard(&id, &thumbnail).ok().flatten(),
+                    )
+                });
+            }
+        }
+        let frame = self
+            .state
+            .seek_storyboard
+            .as_ref()
+            .and_then(|board| board.frame(at, end));
+        let viewport = ui.clip_rect().intersect(ui.ctx().screen_rect());
+        if viewport.width() < 20. || viewport.height() < 32. {
+            return;
+        }
+        let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("seek-preview"));
+        let painter = ui.ctx().layer_painter(layer).with_clip_rect(viewport);
+        let label = painter.layout_no_wrap(clock_label.to_owned(), FontId::proportional(13.), TEXT);
+        let width = if frame.is_some() {
+            216.
+        } else {
+            label.size().x + 20.
+        }
+        .min(viewport.width());
+        let image_height = frame.as_ref().map_or(0., |tile| {
+            (width - 12.).max(0.) * tile.size[1] as f32 / tile.size[0] as f32
+        });
+        let height = image_height + if frame.is_some() { 36. } else { 28. };
+        if height > viewport.height() {
+            return;
+        }
+        let x = (x - width / 2.).clamp(viewport.left(), viewport.right() - width);
+        let above = timeline.top() - height - 6.;
+        let y = if above >= viewport.top() {
+            above
+        } else {
+            (timeline.bottom() + 6.).clamp(viewport.top(), viewport.bottom() - height)
+        };
+        let card = Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
+        painter.rect(
+            card,
+            6.,
+            PANEL,
+            Stroke::new(1_f32, RIM),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(frame) = frame {
+            let image = Rect::from_min_size(
+                card.min + egui::vec2(6., 6.),
+                egui::vec2(width - 12., image_height),
+            );
+            let uv = Rect::from_min_max(
+                egui::pos2(frame.uv_min[0], frame.uv_min[1]),
+                egui::pos2(frame.uv_max[0], frame.uv_max[1]),
+            );
+            painter.rect_filled(image, 0., WELL);
+            self.art.paint_region(&painter, frame.url, image, uv);
+        }
+        painter.galley(
+            egui::pos2(
+                card.center().x - label.size().x / 2.,
+                card.bottom() - 14. - label.size().y / 2.,
+            ),
+            label,
+            TEXT,
+        );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(control_tooltip(), card));
+    }
     fn engine_switch(&mut self, ui: &mut egui::Ui) {
         if crate::OFFICIAL_ONLY {
             return;
         }
         let mut engine = self.prefs.engine;
-        ui.selectable_value(&mut engine, Engine::Web, "Web")
-            .on_hover_text(crate::i18n::text("Официальный плеер Twitch"));
-        ui.selectable_value(&mut engine, Engine::Hls, "HLS")
-            .on_hover_text(crate::i18n::text("Прямой поток через libmpv"));
+        watch_tooltip(
+            ui.selectable_value(&mut engine, Engine::Web, "Web"),
+            crate::i18n::text("Официальный плеер Twitch"),
+        );
+        watch_tooltip(
+            ui.selectable_value(&mut engine, Engine::Hls, "HLS"),
+            crate::i18n::text("Прямой поток через libmpv"),
+        );
         if engine != self.prefs.engine {
             self.switch_engine(engine);
         }
@@ -1421,9 +1544,6 @@ impl Desk {
             }
             ui.add_space(4.);
             match self.state.source {
-                Source::Video(_) => {
-                    secondary(ui, clock(self.state.replay.position_ms as f64 / 1000.))
-                }
                 Source::Live if self.state.playing && !paused => {
                     if let Some(dvr) = self.player.as_ref().and_then(|p| p.dvr()) {
                         if let Some(position) = dvr.position {
