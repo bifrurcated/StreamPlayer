@@ -13,6 +13,23 @@ use url::Url;
 const BUCKET_BYTES: u64 = 8 * 1024 * 1024;
 const BUCKET_ENTRIES: usize = 256;
 const TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
+pub(crate) const EMOTE_HOSTS: &[&str] = &[
+    "cdn.7tv.app",
+    "ipv4-1.eu.cdn.7tv.app",
+    "cdn.betterttv.net",
+    "cdn.frankerfacez.com",
+    "static-cdn.jtvnw.net",
+];
+
+pub(super) fn truncated_webp(bytes: &[u8]) -> bool {
+    if let Some(header) = bytes.get(..12) {
+        if &header[..4] == b"RIFF" && &header[8..] == b"WEBP" {
+            let expected = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
+            return (bytes.len() as u64) < expected;
+        }
+    }
+    false
+}
 
 #[derive(Clone)]
 pub(crate) struct EmoteCache {
@@ -40,9 +57,12 @@ impl EmoteCache {
             return false;
         }
         match url.host_str() {
-            Some("cdn.7tv.app" | "cdn.betterttv.net" | "cdn.frankerfacez.com") => {
-                url.path().starts_with("/emote/")
-            }
+            Some(
+                "cdn.7tv.app"
+                | "ipv4-1.eu.cdn.7tv.app"
+                | "cdn.betterttv.net"
+                | "cdn.frankerfacez.com",
+            ) => url.path().starts_with("/emote/"),
             Some("static-cdn.jtvnw.net") => {
                 url.path().starts_with("/emoticons/v2/") || url.path().starts_with("/emoticons/v1/")
             }
@@ -112,10 +132,14 @@ impl EmoteCache {
             crate::i18n::text("Недопустимый адрес смайлика")
         );
         let mime = |bytes: &[u8]| -> Result<&'static str> {
+            // Animated AVIF uses the AV1 image sequence brand instead of ftypavif.
+            if bytes.get(4..12).is_some_and(|header| header == b"ftypavis") {
+                return Ok("image/avif");
+            }
             match image::guess_format(bytes)? {
                 image::ImageFormat::Png => Ok("image/png"),
                 image::ImageFormat::Gif => Ok("image/gif"),
-                image::ImageFormat::WebP => Ok("image/webp"),
+                image::ImageFormat::WebP if !truncated_webp(bytes) => Ok("image/webp"),
                 image::ImageFormat::Jpeg => Ok("image/jpeg"),
                 image::ImageFormat::Avif => Ok("image/avif"),
                 _ => anyhow::bail!("{}", crate::i18n::text("Неподдерживаемый формат смайлика")),
@@ -347,6 +371,34 @@ mod tests {
             assert_eq!(image.period, 200);
             assert_eq!(fs::read(root.cache().path(url).unwrap()).unwrap(), encoded);
         }
+    }
+
+    #[test]
+    fn preserves_the_mime_type_of_an_animated_avif_in_the_disk_cache() {
+        let root = Temp::new();
+        let bytes = b"\0\0\0\x18ftypavis\0\0\0\0avifavis".to_vec();
+        let (mime, stored) = root.cache().raw_image(SEVEN, || Ok(bytes.clone())).unwrap();
+        assert_eq!(mime, "image/avif");
+        assert_eq!(stored, bytes);
+        let (mime, restored) = root
+            .cache()
+            .raw_image(SEVEN, || panic!("unexpected download"))
+            .unwrap();
+        assert_eq!(mime, "image/avif");
+        assert_eq!(restored, bytes);
+    }
+
+    #[test]
+    fn replaces_a_truncated_webp_cache_entry_with_a_complete_image() {
+        let root = Temp::new();
+        let cache = root.cache();
+        let path = cache.path(SEVEN).unwrap();
+        store(&path, b"RIFF\x20\0\0\0WEBPVP8X").unwrap();
+        let gif = animation();
+        let (mime, bytes) = cache.raw_image(SEVEN, || Ok(gif.clone())).unwrap();
+        assert_eq!(mime, "image/gif");
+        assert_eq!(bytes, gif);
+        assert_eq!(fs::read(path).unwrap(), gif);
     }
 
     #[test]

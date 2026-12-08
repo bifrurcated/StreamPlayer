@@ -71,6 +71,7 @@
   let pendingUse;
   const localImages = location.protocol === "http:" && location.hostname === "localhost";
   const cachedUrl = url => "./emote?url=" + encodeURIComponent(url);
+  const pendingEmotes = new Map();
   let activeEmoteUrls = new Set();
   let communityEnabled = true;
   let noticeTimer;
@@ -79,6 +80,28 @@
   const pageSize = 60;
   let limit = pageSize;
   let advanceFrame = 0;
+
+  function cachedImage(url) {
+    if (pendingEmotes.has(url)) return pendingEmotes.get(url);
+    const load = async () => {
+      // A busy local queue or proxy must not leave a tile permanently blank.
+      for (const delay of [0, 300, 700, 1500, 3000, 5000, 8000, 12000, 20000, 20000, 20000, 20000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        const response = await fetch(cachedUrl(url));
+        if (response.ok) return response.blob();
+        if (response.status !== 503) break;
+      }
+      throw Error("image");
+    };
+    const request = load().finally(() => pendingEmotes.delete(url));
+    pendingEmotes.set(url, request);
+    return request;
+  }
+
+  function sevenPreviewUrl(url) {
+    return url.replace(/^(https:\/\/(?:cdn\.7tv\.app|ipv4-1\.eu\.cdn\.7tv\.app)\/emote\/[a-z0-9]+\/)\d+x\.(?:webp|avif|gif|png)$/i,
+      (_, base) => base + "1x_static.webp");
+  }
 
   function toChat(type, fields) {
     const frame = chat.querySelector("iframe");
@@ -115,7 +138,7 @@
     }
   }, {root:document.getElementById("seven-scroll"), rootMargin:"80px 0px"});
 
-  function emoteTile(code, url, source) {
+  function emoteTile(code, url, source, animated) {
     const tile = document.createElement("button");
     tile.className = "emote-tile";
     tile.type = "button";
@@ -125,39 +148,62 @@
     const title = code + " · " + source;
     tile.title = title;
     tile.setAttribute("aria-label", title);
-    const image = document.createElement("img");
+    let image = document.createElement("img");
     image.alt = "";
-    image.decoding = "async";
-    let attempts = 0;
-    let refresh = 0;
-    function startImage() {
+    let revision = 0;
+    async function startImage() {
       if (!tile.isConnected) return;
+      const current = ++revision;
       tile.dataset.loading = "";
       delete tile.dataset.failed;
-      image.hidden = false;
       tile.title = title;
-      const src = localImages ? cachedUrl(url) : url;
-      image.src = src + (localImages && (attempts || refresh) ? "&attempt=" + refresh + "-" + attempts : "");
+      const active = () => current === revision && tile.isConnected;
+      const previewUrl = localImages ? sevenPreviewUrl(url) : url;
+      let hasImage = false;
+      let hasFullImage = false;
+      async function show(address, preview) {
+        let objectUrl;
+        try {
+          const source = localImages ? await cachedImage(address) : address;
+          if (!active() || (preview && hasFullImage)) return;
+          const next = document.createElement("img");
+          next.alt = "";
+          next.decoding = "async";
+          if (localImages) objectUrl = URL.createObjectURL(source);
+          next.src = objectUrl || source;
+          await next.decode();
+          if (!active() || (preview && hasFullImage)) return;
+          image.replaceWith(next);
+          image = next;
+          hasImage = true;
+          hasFullImage = !preview;
+          delete tile.dataset.loading;
+        } finally {
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+        }
+      }
+      const showPreview = () => show(previewUrl, true).catch(() => {});
+      const preview = animated && previewUrl !== url ? showPreview() : null;
+      try {
+        if (preview) {
+          await Promise.race([preview, new Promise(resolve => setTimeout(resolve, 700))]);
+        }
+        if (active()) await show(url, false);
+      } catch {
+        if (!hasImage && active() && previewUrl !== url) await (preview || showPreview());
+        if (!hasImage && active()) {
+          tile.dataset.failed = "";
+          tile.title = title + tr(" · изображение недоступно");
+        }
+      } finally {
+        if (active()) {
+          delete tile.dataset.loading;
+          refreshRetry();
+        }
+      }
     }
     jobs.set(tile, startImage);
-    image.addEventListener("load", () => {
-      delete tile.dataset.loading;
-      refreshRetry();
-    });
-    image.addEventListener("error", () => {
-      if (!tile.isConnected) return;
-      if (localImages && attempts++ === 0) {
-        setTimeout(startImage, 400);
-        return;
-      }
-      delete tile.dataset.loading;
-      tile.dataset.failed = "";
-      tile.title = title + tr(" · изображение недоступно");
-      refreshRetry();
-    });
     tile.retryImage = () => {
-      attempts = 0;
-      refresh += 1;
       visibleImages.observe(tile);
     };
     const caption = document.createElement("span");
@@ -172,9 +218,9 @@
     const tiles = section.querySelector(".emote-grid");
     const current = new Map(Array.from(tiles.children, tile => [tile.dataset.key, tile]));
     let cursor = tiles.firstElementChild;
-    for (const [code, url, source = "7TV"] of items) {
-      const key = JSON.stringify([code, url, source]);
-      const tile = current.get(key) || emoteTile(code, url, source);
+    for (const [code, url, source = "7TV", , animated] of items) {
+      const key = JSON.stringify([code, url, source, animated]);
+      const tile = current.get(key) || emoteTile(code, url, source, animated);
       tile.dataset.key = key;
       if (tile !== cursor) tiles.insertBefore(tile, cursor);
       cursor = tile.nextElementSibling;
@@ -331,11 +377,13 @@
       if (catalog?.channel === data.channel) sendCatalog();
     }
     if (data.type === "emote-fetch" && localImages && communityEnabled && activeEmoteUrls.has(data.url)) {
-      void fetch(cachedUrl(data.url)).then(async response => {
-        if (!response.ok) throw Error("image");
-        const image = await response.blob();
-        if (image.size > 512 * 1024) throw Error("size");
-        return await new Promise((resolve, reject) => {
+      void cachedImage(data.url).catch(error => {
+        const preview = sevenPreviewUrl(data.url);
+        if (preview === data.url) throw error;
+        return cachedImage(preview);
+      }).then(image => {
+        if (image.size > 2 * 1024 * 1024) throw Error("size");
+        return new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(reader.result);
           reader.onerror = reject;

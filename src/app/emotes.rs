@@ -70,7 +70,7 @@ impl EmoteCatalog {
             .find_map(|set| self.sets.get(&set)?.items.get(code))
     }
 
-    pub(super) fn web_items(&self) -> Vec<(&str, &str, &str, bool)> {
+    pub(super) fn web_items(&self) -> Vec<(&str, &str, &str, bool, bool)> {
         [true, false]
             .into_iter()
             .flat_map(|channel| {
@@ -83,6 +83,7 @@ impl EmoteCatalog {
                                 emote.url.as_str(),
                                 provider.label(),
                                 channel,
+                                emote.animated,
                             )
                         })
                     })

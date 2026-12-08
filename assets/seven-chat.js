@@ -10,6 +10,7 @@
   const unavailable = new Set();
   const pendingImages = new Set();
   const images = new Map();
+  let imageBytes = 0;
   let useCache = false;
 
   function displaySource(url, request = false) {
@@ -209,8 +210,13 @@
     }
     if (data.type === "emote-image" && pendingImages.delete(data.url)) {
       if (typeof data.src === "string" && /^data:image\/(?:png|gif|webp|jpeg|avif);base64,/.test(data.src)) {
-        if (images.size >= 128) images.delete(images.keys().next().value);
+        while (images.size && (images.size >= 128 || imageBytes + data.src.length > 32 * 1024 * 1024)) {
+          const [url, src] = images.entries().next().value;
+          images.delete(url);
+          imageBytes -= src.length;
+        }
         images.set(data.url, data.src);
+        imageBytes += data.src.length;
         const codes = [];
         for (const [code, url] of emotes) if (url === data.url) codes.push(code);
         if (codes.length) document.querySelectorAll(fragments).forEach(part => {

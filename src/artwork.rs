@@ -1,4 +1,5 @@
 pub(crate) mod emote_cache;
+pub(crate) mod emote_transport;
 
 use crate::services::Services;
 use anyhow::{ensure, Context, Result};

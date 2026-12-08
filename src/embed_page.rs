@@ -1,4 +1,5 @@
 use crate::artwork::emote_cache::EmoteCache;
+use crate::artwork::emote_transport::{self, ProxyPending, Transport};
 use anyhow::{ensure, Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -55,16 +56,16 @@ impl EmbedPage {
         let (images, downloads) = mpsc::sync_channel::<(TcpStream, String)>(32);
         let downloads = Arc::new(Mutex::new(downloads));
         let cache = EmoteCache::for_user();
-        let emote_client = Arc::new(OnceLock::new());
-        let prefer_ipv4 = Arc::new(AtomicBool::new(false));
+        let thumbnail_client = Arc::new(OnceLock::new());
+        let transport = reader_html.is_none().then(Transport::shared);
         for _ in 0..6 {
-            let (downloads, cache, emote_client, stop) = (
+            let (downloads, cache, thumbnail_client, transport, stop) = (
                 downloads.clone(),
                 cache.clone(),
-                emote_client.clone(),
+                thumbnail_client.clone(),
+                transport.clone(),
                 stop.clone(),
             );
-            let prefer_ipv4 = prefer_ipv4.clone();
             std::thread::spawn(move || loop {
                 let next = downloads.lock().unwrap().recv();
                 let Ok((mut stream, url)) = next else {
@@ -74,8 +75,11 @@ impl EmbedPage {
                     break;
                 }
                 let result = cache.raw_image(&url, || {
+                    if let Some(transport) = &transport {
+                        return transport.fetch(&url);
+                    }
                     // A cached image or an empty chat needs no HTTP runtime at startup.
-                    let http = emote_client
+                    let http = thumbnail_client
                         .get_or_init(|| {
                             reqwest::blocking::Client::builder()
                                 .http1_only()
@@ -87,35 +91,7 @@ impl EmbedPage {
                         })
                         .as_ref()
                         .map_err(|error| anyhow::anyhow!("{error}"))?;
-                    let ipv4 = url
-                        .strip_prefix("https://cdn.7tv.app/")
-                        .map(|path| format!("https://ipv4-1.eu.cdn.7tv.app/{path}"));
-                    if let Some(ipv4) = ipv4.as_deref() {
-                        let prefer = prefer_ipv4.load(Ordering::Relaxed);
-                        let (first, second) = if prefer {
-                            (ipv4, url.as_str())
-                        } else {
-                            (url.as_str(), ipv4)
-                        };
-                        return download_emote(http, first).or_else(|error| {
-                            if error
-                                .downcast_ref::<reqwest::Error>()
-                                .and_then(reqwest::Error::status)
-                                == Some(reqwest::StatusCode::NOT_FOUND)
-                            {
-                                if let Some(base) = first.strip_suffix("/1x.webp") {
-                                    return download_emote(http, &format!("{base}/2x.webp"))
-                                        .or_else(|_| {
-                                            download_emote(http, &format!("{base}/1x.avif"))
-                                        });
-                                }
-                            }
-                            let bytes = download_emote(http, second)?;
-                            prefer_ipv4.store(!prefer, Ordering::Relaxed);
-                            Ok(bytes)
-                        });
-                    }
-                    download_emote(http, &url)
+                    emote_transport::download(http, &Url::parse(&url)?, 2 * 1024 * 1024)
                 });
                 let _ = match result {
                     Ok((mime, bytes)) => respond(
@@ -124,6 +100,13 @@ impl EmbedPage {
                         mime,
                         &bytes,
                         "private, max-age=86400",
+                    ),
+                    Err(error) if error.is::<ProxyPending>() => respond(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"",
+                        "no-store",
                     ),
                     Err(_) => respond(
                         &mut stream,
@@ -256,18 +239,6 @@ fn serve(
     respond(&mut stream, status, mime, body, "no-store")
 }
 
-fn download_emote(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
-    let response = http.get(url).send()?.error_for_status()?;
-    let mut bytes = Vec::new();
-    response.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 2 * 1024 * 1024,
-        "{}",
-        crate::i18n::text("Слишком большой смайлик")
-    );
-    Ok(bytes)
-}
-
 fn respond(
     stream: &mut TcpStream,
     status: &str,
@@ -309,6 +280,50 @@ mod tests {
                 image::guess_format(&response.bytes().unwrap()).unwrap(),
                 image::ImageFormat::WebP
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "downloads the reported 7TV animations and a preview through the local bridge"]
+    fn loopback_loads_reported_seven_emotes() {
+        let page = EmbedPage::loopback(None).unwrap();
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(40))
+            .build()
+            .unwrap();
+        for (name, id, file) in [
+            ("AlienPls3", "01F6M5ZD3R0002B6P5MWZDK80C", "1x.webp"),
+            ("AREYOUAGIRL", "01F6N58M5R0004P7N4A9PK7KD9", "1x.webp"),
+            ("COCKA", "60af06afb74ea8ff79507c4a", "1x.webp"),
+            (
+                "AlienPls3 preview",
+                "01F6M5ZD3R0002B6P5MWZDK80C",
+                "1x_static.webp",
+            ),
+        ] {
+            let mut url = Url::parse(page.url()).unwrap().join("emote").unwrap();
+            url.query_pairs_mut()
+                .append_pair("url", &format!("https://cdn.7tv.app/emote/{id}/{file}"));
+            let response = http
+                .get(url)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap_or_else(|error| {
+                    panic!("{name}: {error}");
+                });
+            let content_type = response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(matches!(
+                content_type.as_str(),
+                "image/webp" | "image/avif" | "image/gif"
+            ));
+            let bytes = response.bytes().unwrap();
+            assert!(bytes.len() > 100);
+            println!("{name}: {content_type}, {} bytes", bytes.len());
         }
     }
 

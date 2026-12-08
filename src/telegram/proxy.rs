@@ -196,7 +196,8 @@ fn allowed_target(request_line: &str, destinations: Destinations) -> Option<&str
             || host
                 .strip_suffix(domain)
                 .is_some_and(|prefix| prefix.ends_with('.'))
-    });
+    }) || destinations == Destinations::Twitch
+        && crate::artwork::emote_cache::EMOTE_HOSTS.contains(&host);
     (valid && allowed).then_some(host)
 }
 
@@ -324,6 +325,10 @@ mod tests {
             "usher.ttvnw.net",
             "video-weaver.ams01.hls.ttvnw.net",
             "video-edge.live-video.net",
+            "cdn.7tv.app",
+            "ipv4-1.eu.cdn.7tv.app",
+            "cdn.betterttv.net",
+            "cdn.frankerfacez.com",
         ] {
             let request = format!("CONNECT {host}:443 HTTP/1.1");
             assert_eq!(allowed_target(&request, Destinations::Twitch), Some(host));
@@ -333,6 +338,8 @@ mod tests {
             "CONNECT t.me:443 HTTP/1.1",
             "CONNECT twitch.tv.other:443 HTTP/1.1",
             "CONNECT twitch.tv:80 HTTP/1.1",
+            "CONNECT fake.cdn.7tv.app:443 HTTP/1.1",
+            "CONNECT api.7tv.app:443 HTTP/1.1",
         ] {
             assert!(allowed_target(request, Destinations::Twitch).is_none());
         }
