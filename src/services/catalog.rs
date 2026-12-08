@@ -1,7 +1,7 @@
 use super::{discovery::CategoryCard, ApiFailure, Services};
 use anyhow::{bail, Context, Result};
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const PUBLIC_CHANNEL: &str = r#"query ChannelByLogin($login:String!) {
@@ -45,7 +45,7 @@ pub struct Channel {
     pub created_at: Option<time::OffsetDateTime>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Video {
     pub id: String,
     pub title: String,

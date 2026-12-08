@@ -238,15 +238,30 @@ impl Artwork {
     }
 
     pub fn image(&mut self, ui: &mut egui::Ui, url: &str, height: f32) -> Option<egui::Response> {
-        // A long chat lays out older, off-screen rows too. Keep them from filling
-        // the download queue ahead of messages that are actually visible.
         let top = ui.next_widget_position().y;
-        if top + 2. * height < ui.clip_rect().top() || top > ui.clip_rect().bottom() + height {
-            return None;
-        }
-        let (id, size) = self.texture(ui.ctx(), url)?;
+        let near_viewport =
+            top + 2. * height >= ui.clip_rect().top() && top <= ui.clip_rect().bottom() + height;
+        let texture = if near_viewport {
+            Some(self.texture(ui.ctx(), url)?.0)
+        } else {
+            None
+        };
+
+        // Rows outside the viewport still contribute to the scroll offset.
+        // Measure loaded images there without scheduling downloads or animation.
+        let entry = self.entries.get(url)?;
+        let size = if let Some(picture) = &entry.image {
+            let [width, height] = picture.frames.first()?.0.size;
+            egui::vec2(width as f32, height as f32)
+        } else {
+            entry.texture.as_ref()?.size_vec2()
+        };
         let scale = (height / size.y).min(ui.available_width().max(height) / size.x);
-        Some(ui.image((id, size * scale)))
+        let size = size * scale;
+        Some(match texture {
+            Some(id) => ui.image((id, size)),
+            None => ui.allocate_exact_size(size, egui::Sense::hover()).1,
+        })
     }
 
     pub fn size_within_width(&self, url: &str, max_width: f32) -> Option<Vec2> {
@@ -306,6 +321,48 @@ impl Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_image_keeps_its_size_across_the_scroll_clip_without_queuing_hidden_images() {
+        let url = "badge";
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let (queue, jobs) = mpsc::sync_channel(1);
+        let (worker, done) = mpsc::sync_channel(1);
+        let mut art = Artwork {
+            queue,
+            done,
+            entries: HashMap::new(),
+            started: Instant::now(),
+        };
+        let ctx = egui::Context::default();
+        assert!(art.texture(&ctx, url).is_none());
+        worker
+            .send((
+                jobs.recv().unwrap(),
+                Some(decode(&png.into_inner()).unwrap()),
+            ))
+            .unwrap();
+        art.poll();
+        // The image goes out of view before its first texture upload and again after upload.
+        for hidden in [true, false, true, false] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if hidden {
+                        ui.set_clip_rect(ui.clip_rect().translate(egui::vec2(0., 250.)));
+                        assert!(art.image(ui, "never-loaded", 18.).is_none());
+                    }
+                    assert_eq!(
+                        art.image(ui, url, 18.).unwrap().rect.size(),
+                        egui::vec2(36., 18.)
+                    );
+                });
+            });
+            assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
 
     #[test]
     fn static_preview_releases_pixels_after_upload_and_keeps_texture_in_budget() {

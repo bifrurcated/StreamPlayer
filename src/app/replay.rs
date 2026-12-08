@@ -13,10 +13,13 @@ pub(super) struct Replay {
     generation: u64,
     in_flight: Option<u64>,
     last_request_ms: Option<i64>,
+    retry_at: Option<Instant>,
+    retry_attempts: usize,
     seek_started: Option<Instant>,
 }
 
 const VISIBLE_MESSAGES: usize = 160;
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
 impl Replay {
     pub fn clear(&mut self) {
@@ -37,6 +40,8 @@ impl Replay {
         self.messages.clear();
         self.position_ms = at;
         self.last_request_ms = None;
+        self.retry_at = None;
+        self.retry_attempts = 0;
         self.seek_started = Some(Instant::now());
         self.loading = false;
         self.error = None;
@@ -90,7 +95,8 @@ impl Replay {
         if observed < self.position_ms - 2_000 || observed > self.position_ms + 30_000 {
             self.reset(observed);
         }
-        self.position_ms = observed;
+        // Keep messages that were already shown when the decoder clock jitters.
+        self.position_ms = self.position_ms.max(observed);
         self.retire_previous_messages();
     }
 
@@ -98,7 +104,12 @@ impl Replay {
         if self.in_flight.is_some() || self.done || self.error.is_some() {
             return None;
         }
-        if let Some(last) = self.last_request_ms {
+        if let Some(retry_at) = self.retry_at {
+            if Instant::now() < retry_at {
+                return None;
+            }
+            self.retry_at = None;
+        } else if let Some(last) = self.last_request_ms {
             let next = self
                 .messages
                 .back()
@@ -124,6 +135,7 @@ impl Replay {
         self.loading = false;
         match result {
             Ok(page) => {
+                self.retry_attempts = 0;
                 self.done = page.end_of_chat;
                 let mut ids: HashSet<_> = self.messages.iter().map(|m| m.id.clone()).collect();
                 self.messages.extend(
@@ -142,7 +154,15 @@ impl Replay {
                 }
                 self.retire_previous_messages();
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                if let Some(&delay) = RETRY_DELAYS.get(self.retry_attempts) {
+                    self.retry_attempts += 1;
+                    self.loading = true;
+                    self.retry_at = Some(Instant::now() + delay);
+                } else {
+                    self.error = Some(error);
+                }
+            }
         }
     }
 }
@@ -282,6 +302,43 @@ mod tests {
         );
         replay.clear();
         assert!(visible(&replay).is_empty());
+    }
+
+    #[test]
+    fn chat_clock_ignores_small_backwards_jitter_and_accepts_seeks() {
+        let mut state = Replay::default();
+        state.reset(20_000);
+        state.track(20_200);
+        state.track(19_850);
+        assert_eq!(state.position_ms, 20_200);
+        state.track(20_300);
+        assert_eq!(state.position_ms, 20_300);
+        state.track(11_000);
+        assert_eq!(state.position_ms, 11_000);
+        state.reset(10_500);
+        state.track(10_450);
+        assert_eq!(state.position_ms, 10_500);
+    }
+
+    #[test]
+    fn chat_request_retries_at_the_playhead_with_a_bounded_delay() {
+        let mut state = Replay::default();
+        state.reset(12_000);
+        let (id, _) = state.request().unwrap();
+        state.receive(id, Err("temporary".into()));
+        assert!(state.request().is_none());
+        assert!(state.error.is_none());
+        state.track(12_500);
+        state.retry_at = Some(Instant::now());
+        let (id, offset) = state.request().unwrap();
+        assert_eq!(offset, 12);
+        state.receive(id, Err("temporary".into()));
+        assert!(state.request().is_none());
+        state.retry_at = Some(Instant::now());
+        let (id, _) = state.request().unwrap();
+        state.receive(id, Err("still unavailable".into()));
+        assert_eq!(state.error.as_deref(), Some("still unavailable"));
+        assert!(state.request().is_none());
     }
 
     #[test]

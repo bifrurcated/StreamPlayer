@@ -210,6 +210,7 @@ struct DeskState {
     next_archive_check: Instant,
     rewind_seconds: u64,
     vod: Option<Video>,
+    recording_ended: bool,
     paused: bool,
     playing: bool,
 }
@@ -258,6 +259,8 @@ pub struct Desk {
     signing_out: bool,
     chat_open: bool,
     volume_save_at: Option<Instant>,
+    next_recording_save: Instant,
+    recording_progress_dirty: bool,
     muted: bool,
     fullscreen: bool,
     player_settings: Option<interface::PlayerSettings>,
@@ -333,6 +336,7 @@ impl Desk {
             next_archive_check: Instant::now(),
             rewind_seconds: 0,
             vod: None,
+            recording_ended: false,
             paused: false,
             playing: false,
         };
@@ -386,6 +390,8 @@ impl Desk {
             auth_status: String::new(),
             chat_open: true,
             volume_save_at: None,
+            next_recording_save: Instant::now(),
+            recording_progress_dirty: false,
             muted: false,
             fullscreen: false,
             player_settings: None,
@@ -400,6 +406,20 @@ impl Desk {
         }
         if let Some(channel) = std::env::args().nth(1) {
             app.open_channel(&channel);
+        } else if let Some(saved) = app
+            .prefs
+            .recordings
+            .active()
+            .filter(|entry| {
+                channel_input(&entry.channel).is_ok()
+                    && TwitchPage::video(&entry.video.id, 0.).is_ok()
+            })
+            .cloned()
+        {
+            app.channel_login = saved.channel.clone();
+            let start = saved.position(saved.video.duration_secs);
+            app.open_video_at(saved.video, start, saved.paused);
+            app.refresh_channel();
         } else {
             app.fetch_cards(browse::FeedKind::Home, false);
         }
@@ -450,12 +470,14 @@ impl Desk {
         Ok(())
     }
     fn reset_media_state(&mut self) {
+        self.save_recording_progress(false);
         self.watch_wheel = 0.;
         self.watch_arrow_scroll = Default::default();
         self.state.replay.clear();
         self.state.media_epoch += 1;
         self.state.playing = false;
         self.state.paused = false;
+        self.state.recording_ended = false;
         self.state.media_open = false;
         self.state.finding_archive = false;
         self.state.archive_available = false;
@@ -599,6 +621,8 @@ impl Desk {
         self.page = Page::Watch;
         self.state.vod = None;
         self.state.source = Source::Live;
+        self.recording_progress_dirty |= self.prefs.recordings.stop();
+        self.flush_recording_progress();
         self.status = "Подключение к эфиру…".into();
         self.refresh_channel();
         let playback = self.play_selected(0.);
@@ -678,15 +702,16 @@ impl Desk {
         }
     }
     fn open_video(&mut self, v: Video) {
-        self.open_video_at(v, 0, false);
+        let start = self.prefs.recordings.position(&v);
+        self.open_video_at(v, start, false);
     }
-    fn open_video_at(&mut self, v: Video, start_secs: u64, pause: bool) {
+    fn open_video_at(&mut self, v: Video, start: f64, pause: bool) {
         self.reset_media_state();
         self.page = Page::Watch;
         self.state.source = Source::Video(v.id.clone());
         self.state.vod = Some(v);
         self.status = "Открываем запись в плеере Twitch…".into();
-        let result = self.play_selected(start_secs as f64);
+        let result = self.play_selected(start);
         self.report(result);
         self.restore_seek_pause(pause);
     }
@@ -759,6 +784,7 @@ impl Desk {
                 .as_ref()
                 .context(crate::i18n::text("Плеер не открыт"))?
                 .seek(target as f64 / 1000.)?;
+            self.state.recording_ended = false;
             self.state.replay.reset(target);
         }
         Ok(())
@@ -964,7 +990,7 @@ impl Desk {
                 match result {
                     Ok(Some(v)) if v.duration_secs > 0 => {
                         let start = v.duration_secs.saturating_sub(offset);
-                        self.open_video_at(v, start, self.state.paused);
+                        self.open_video_at(v, start as f64, self.state.paused);
                     }
                     Ok(_) => {
                         self.status =
@@ -1187,6 +1213,7 @@ impl Desk {
                     PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
                     PlayerEvent::Notice(message) => self.status = message,
                     PlayerEvent::Playing => {
+                        self.state.recording_ended = false;
                         self.state.playing = true;
                         self.state.paused = false;
                         self.status.clear();
@@ -1197,6 +1224,12 @@ impl Desk {
                     }
                     PlayerEvent::Ended => {
                         self.state.playing = false;
+                        self.state.recording_ended = true;
+                        if let Some(video) = &self.state.vod {
+                            self.recording_progress_dirty |=
+                                self.prefs.recordings.forget(&video.id);
+                            self.flush_recording_progress();
+                        }
                         self.status = "Воспроизведение завершено".into();
                     }
                     PlayerEvent::Offline => {
@@ -1233,6 +1266,10 @@ impl Desk {
             self.check_live_archive();
         }
         self.poll_replay();
+        if Instant::now() >= self.next_recording_save {
+            self.save_recording_progress(true);
+            self.next_recording_save = Instant::now() + Duration::from_secs(15);
+        }
         self.poll_browse();
         if self.prefs.engine == Engine::Hls
             && self.page == Page::Watch
@@ -1321,6 +1358,33 @@ impl Desk {
         }
     }
 
+    fn save_recording_progress(&mut self, resume_on_start: bool) {
+        if let Some(video) = self.state.vod.as_ref().filter(|_| {
+            self.state.media_open && !self.state.recording_ended && !self.channel_login.is_empty()
+        }) {
+            self.recording_progress_dirty |= self.prefs.recordings.remember(
+                crate::preferences::SavedRecording {
+                    channel: self.channel_login.clone(),
+                    video: video.clone(),
+                    position_ms: (self.position() * 1000.).round() as i64,
+                    paused: self.state.paused,
+                },
+                resume_on_start,
+            );
+        } else if !resume_on_start && self.state.vod.is_some() {
+            self.recording_progress_dirty |= self.prefs.recordings.stop();
+        }
+        self.flush_recording_progress();
+    }
+
+    fn flush_recording_progress(&mut self) {
+        if self.recording_progress_dirty {
+            let result = self.prefs.save();
+            self.recording_progress_dirty = result.is_err();
+            self.report(result);
+        }
+    }
+
     fn flush_volume(&mut self) {
         if self.volume_save_at.take().is_some() {
             let result = self.prefs.save();
@@ -1339,6 +1403,7 @@ impl Desk {
 }
 impl Drop for Desk {
     fn drop(&mut self) {
+        self.save_recording_progress(true);
         self.flush_volume();
         self.state.emote_cancel.store(true, Ordering::Release);
         self.cancel_sign_in();

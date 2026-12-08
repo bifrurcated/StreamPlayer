@@ -1363,7 +1363,12 @@ impl Desk {
         {
             let r = if stopped {
                 self.status = "Открываем плеер Twitch…".into();
-                self.play_selected(0.)
+                let start = self
+                    .state
+                    .vod
+                    .as_ref()
+                    .map_or(0., |video| self.prefs.recordings.position(video));
+                self.play_selected(start)
             } else {
                 self.toggle_pause()
             };
@@ -2124,20 +2129,25 @@ impl Desk {
             }
             return;
         }
+        ui.spacing_mut().scroll.floating = false;
         egui::ScrollArea::vertical()
             .id_salt(("replay-chat", self.state.media_epoch))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .animated(false)
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for msg in messages {
-                    chat_message(
-                        ui,
-                        msg,
-                        &self.state.badges,
-                        &self.state.emotes,
-                        &mut self.art,
-                        self.prefs.community_emotes,
-                    );
+                    ui.push_id(&msg.id, |ui| {
+                        chat_message(
+                            ui,
+                            msg,
+                            &self.state.badges,
+                            &self.state.emotes,
+                            &mut self.art,
+                            self.prefs.community_emotes,
+                        );
+                    });
                 }
             });
     }

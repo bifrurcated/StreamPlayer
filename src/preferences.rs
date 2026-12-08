@@ -38,6 +38,72 @@ pub struct SavedQuality {
     pub name: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedRecording {
+    pub channel: String,
+    pub video: crate::services::Video,
+    pub position_ms: i64,
+    pub paused: bool,
+}
+
+impl SavedRecording {
+    pub fn position(&self, duration_secs: u64) -> f64 {
+        let seconds = self.position_ms.max(0) as f64 / 1000.;
+        if duration_secs > 0 && seconds >= duration_secs as f64 {
+            0.
+        } else {
+            seconds
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RecordingHistory {
+    recent: Vec<SavedRecording>,
+    resume_on_start: bool,
+}
+
+impl RecordingHistory {
+    pub fn active(&self) -> Option<&SavedRecording> {
+        self.recent.first().filter(|_| self.resume_on_start)
+    }
+
+    pub fn position(&self, video: &crate::services::Video) -> f64 {
+        self.recent
+            .iter()
+            .find(|entry| entry.video.id == video.id)
+            .map_or(0., |entry| entry.position(video.duration_secs))
+    }
+
+    pub fn remember(&mut self, entry: SavedRecording, resume_on_start: bool) -> bool {
+        if self.recent.first() == Some(&entry) && self.resume_on_start == resume_on_start {
+            return false;
+        }
+        self.recent.retain(|saved| saved.video.id != entry.video.id);
+        self.recent.insert(0, entry);
+        self.recent.truncate(50);
+        self.resume_on_start = resume_on_start;
+        true
+    }
+
+    pub fn stop(&mut self) -> bool {
+        std::mem::take(&mut self.resume_on_start)
+    }
+
+    pub fn forget(&mut self, video_id: &str) -> bool {
+        if self
+            .active()
+            .is_some_and(|entry| entry.video.id == video_id)
+        {
+            self.resume_on_start = false;
+        }
+        let len = self.recent.len();
+        self.recent.retain(|entry| entry.video.id != video_id);
+        len != self.recent.len()
+    }
+}
+
 pub(crate) const DEFAULT_CHAT_WIDTH: f32 = 320.;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +190,7 @@ pub struct Preferences {
     pub hls: HlsSettings,
     pub hls_quality: Option<SavedQuality>,
     pub web_quality: Option<SavedQuality>,
+    pub(crate) recordings: RecordingHistory,
 }
 
 impl Default for Preferences {
@@ -144,6 +211,7 @@ impl Default for Preferences {
             hls: HlsSettings::default(),
             hls_quality: None,
             web_quality: None,
+            recordings: RecordingHistory::default(),
         }
     }
 }
@@ -263,6 +331,56 @@ mod tests {
     }
 
     #[test]
+    fn recording_positions_survive_restart_and_stopped_recordings_remain_available() {
+        let path =
+            std::env::temp_dir().join(format!("desk-recordings-{}.json", rand::random::<u64>()));
+        fs::write(&path, r#"{"volume":42}"#).unwrap();
+        let mut prefs = Preferences::load_at(&path);
+        assert!(prefs.recordings.active().is_none());
+        let recording = |id: &str, position_ms| SavedRecording {
+            channel: "streamer".into(),
+            video: crate::services::Video {
+                id: id.into(),
+                title: "Recording".into(),
+                thumbnail_url: String::new(),
+                duration_secs: 3600,
+                kind: "archive".into(),
+                stream_id: None,
+                created_at: None,
+                views: None,
+            },
+            position_ms,
+            paused: true,
+        };
+        let first = recording("123", 45_875);
+        let second = recording("456", 905_125);
+        assert!(prefs.recordings.remember(first.clone(), false));
+        assert!(prefs.recordings.remember(second.clone(), true));
+        assert!(!prefs.recordings.remember(second.clone(), true));
+        prefs.save_at(&path).unwrap();
+
+        let mut loaded = Preferences::load_at(&path);
+        let active = loaded.recordings.active().unwrap();
+        assert_eq!(active.video.id, "456");
+        assert_eq!(active.channel, "streamer");
+        assert!(active.paused);
+        assert_eq!(active.position(3600), 905.125);
+        assert_eq!(loaded.recordings.position(&first.video), 45.875);
+        assert_eq!(active.position(900), 0.);
+        assert!(loaded.recordings.stop());
+        loaded.save_at(&path).unwrap();
+
+        let mut loaded = Preferences::load_at(&path);
+        assert!(loaded.recordings.active().is_none());
+        assert_eq!(loaded.recordings.position(&second.video), 905.125);
+        assert!(loaded.recordings.forget("456"));
+        assert_eq!(loaded.recordings.position(&second.video), 0.);
+        assert_eq!(loaded.recordings.position(&first.video), 45.875);
+        assert_eq!(loaded.volume, 42.);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn previous_volume_is_loaded_for_the_next_session() {
         let path = std::env::temp_dir().join(format!("desk-volume-{}.json", rand::random::<u64>()));
         fs::write(&path, r#"{"engine":"web","theater":true}"#).unwrap();
@@ -290,6 +408,7 @@ mod tests {
             check_updates: false,
             hls_quality: None,
             web_quality: None,
+            recordings: RecordingHistory::default(),
             language: Some("es-MX".into()),
             telegram_proxy: "socks5://127.0.0.1:1080".into(),
             navigation_expanded: Some(true),
