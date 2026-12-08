@@ -10,7 +10,7 @@ cargo +stable-x86_64-pc-windows-msvc build --release --locked
 cargo +stable-x86_64-pc-windows-msvc test --release --locked
 ```
 
-GitHub Actions использует MSVC для сборки и тестов при отправке изменений и в pull request.
+GitHub Actions использует MSVC для сборки и тестов при отправке изменений в ветку и в pull request. Успешные запуски в ветке master сохраняют зависимости Cargo и их скомпилированные артефакты для следующих запусков. Первый запуск на новой версии Rust заполняет кэш заново. Для получения ZIP с тега запустите Windows вручную.
 
 Флаг Cargo `official-only` выбирает официальный плеер Twitch и Helix при компиляции. Через Twitch GraphQL загружаются описание, баннеры и соцссылки канала, а также история чата записей.
 
