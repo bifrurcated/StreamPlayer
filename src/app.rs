@@ -438,6 +438,9 @@ impl Desk {
         if let Some(quality) = saved {
             player.restore_quality(quality)?;
         }
+        if matches!(self.state.source, Source::Video(_)) {
+            self.state.replay.reset((start * 1000.).round() as i64);
+        }
         self.state.media_open = true;
         self.state.web_emotes_dirty = true;
         crate::diagnostics::log(
@@ -449,7 +452,7 @@ impl Desk {
     fn reset_media_state(&mut self) {
         self.watch_wheel = 0.;
         self.watch_arrow_scroll = Default::default();
-        self.state.replay.reset(0);
+        self.state.replay.clear();
         self.state.media_epoch += 1;
         self.state.playing = false;
         self.state.paused = false;
@@ -473,13 +476,9 @@ impl Desk {
         let saved = self.prefs.save();
         if active {
             self.status = "Переключаем плеер…".into();
-            let result = self.play_selected(start).and_then(|_| {
-                if let Some(player) = self.player.as_ref().filter(|_| paused) {
-                    player.set_paused(true)?;
-                }
-                Ok(())
-            });
+            let result = self.play_selected(start);
             self.report(result);
+            self.restore_seek_pause(paused);
         }
         self.report(saved);
     }
@@ -683,9 +682,6 @@ impl Desk {
     }
     fn open_video_at(&mut self, v: Video, start_secs: u64, pause: bool) {
         self.reset_media_state();
-        if start_secs > 0 {
-            self.state.replay.reset((start_secs * 1000) as i64);
-        }
         self.page = Page::Watch;
         self.state.source = Source::Video(v.id.clone());
         self.state.vod = Some(v);
@@ -750,13 +746,11 @@ impl Desk {
         Ok(())
     }
     fn position(&self) -> f64 {
-        self.player
-            .as_ref()
-            .and_then(|p| p.position())
-            .unwrap_or_else(|| match self.state.source {
-                Source::Video(_) => self.state.replay.position_ms.max(0) as f64 / 1000.,
-                Source::Live => 0.,
-            })
+        let observed = self.player.as_ref().and_then(|p| p.position());
+        match self.state.source {
+            Source::Video(_) => self.state.replay.playback_position(observed),
+            Source::Live => observed.unwrap_or(0.),
+        }
     }
     fn seek_time(&mut self, target: i64) -> Result<()> {
         if let Some(vod) = &self.state.vod {
@@ -776,6 +770,18 @@ impl Desk {
             .context(crate::i18n::text("Плеер не открыт"))?
             .set_paused(paused)?;
         self.state.paused = paused;
+        Ok(())
+    }
+    fn adjust_volume(&mut self, steps: i64) -> Result<()> {
+        let volume =
+            (self.prefs.volume + steps as f64 * 5.).clamp(0., self.prefs.engine.max_volume());
+        if volume != self.prefs.volume {
+            self.player
+                .as_ref()
+                .context(crate::i18n::text("Плеер не открыт"))?
+                .set_volume(volume)?;
+            self.remember_volume(volume);
+        }
         Ok(())
     }
     fn validate(&mut self) {
@@ -1163,12 +1169,19 @@ impl Desk {
                         self.watch_wheel = (self.watch_wheel + delta).clamp(-900., 900.);
                     }
                     PlayerEvent::WatchWheel(_) => {}
-                    PlayerEvent::WatchArrow(direction)
-                        if self.page == Page::Watch && !self.multistream.active =>
-                    {
-                        self.watch_arrow_scroll.add_steps(i64::from(direction));
+                    PlayerEvent::WatchArrow(direction) if self.watch_shortcuts_allowed() => {
+                        if self.fullscreen || self.prefs.theater {
+                            let result = self.adjust_volume(-i64::from(direction));
+                            self.report(result);
+                        } else {
+                            self.watch_arrow_scroll.add_steps(i64::from(direction));
+                        }
                     }
-                    PlayerEvent::WatchArrow(_) => {}
+                    PlayerEvent::WatchPause if self.watch_shortcuts_allowed() => {
+                        let result = self.toggle_pause();
+                        self.report(result);
+                    }
+                    PlayerEvent::WatchArrow(_) | PlayerEvent::WatchPause => {}
                     PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
                     PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
                     PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),

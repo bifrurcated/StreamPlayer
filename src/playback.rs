@@ -49,7 +49,7 @@ pub trait Playback {
     fn rtx_status(&self) -> RtxStatus {
         RtxStatus::Off
     }
-    fn set_watch_arrow_keys(&self, _enabled: bool) -> Result<()> {
+    fn set_watch_keys(&self, _enabled: bool) -> Result<()> {
         Ok(())
     }
     fn set_web_chat(&self, _visible: bool) -> Result<()> {
@@ -1002,11 +1002,12 @@ impl Playback for HlsPlayer {
         }
     }
     fn position(&self) -> Option<f64> {
-        self.native
-            .borrow()
-            .player
-            .as_ref()
-            .and_then(Player::position)
+        let state = self.native.borrow();
+        // A newly loaded VOD can expose zero before mpv applies its start offset.
+        if state.channel.is_none() && !state.playback_started {
+            return None;
+        }
+        state.player.as_ref().and_then(Player::position)
     }
     fn seek(&self, seconds: f64) -> Result<()> {
         let mut s = self.native.borrow_mut();

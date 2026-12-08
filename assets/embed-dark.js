@@ -9,19 +9,25 @@
   if (origin === "https://player.twitch.tv") {
     const surfaceOrigin = location.ancestorOrigins[0];
     if (surfaceOrigin) {
-      let arrowKeys = false;
+      let watchKeys = false;
       window.addEventListener("message", ({source, origin, data}) => {
-        if (source === parent && origin === surfaceOrigin && data?.type === "watch-arrow-keys") {
-          arrowKeys = data.enabled === true;
+        if (source === parent && origin === surfaceOrigin && data?.type === "watch-keys") {
+          watchKeys = data.enabled === true;
         }
       });
       window.addEventListener("keydown", event => {
-        if (!arrowKeys || !event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
-            (event.key !== "ArrowDown" && event.key !== "ArrowUp") ||
+        if (!watchKeys || !event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
             event.target.closest?.("input,textarea,select,[contenteditable],[role=slider],[role=menu],[role=listbox],[role=combobox]")) return;
+        const space = event.key === " ";
+        if (space ? event.target.closest?.("button,a,[role=button],[role=link],[role=checkbox],[role=switch]") :
+            event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        parent.postMessage({type:"watch-arrow", direction:event.key === "ArrowDown" ? 1 : -1}, surfaceOrigin);
+        if (space) {
+          if (!event.repeat) parent.postMessage({type:"watch-pause"}, surfaceOrigin);
+        } else {
+          parent.postMessage({type:"watch-arrow", direction:event.key === "ArrowDown" ? 1 : -1}, surfaceOrigin);
+        }
       }, true);
       window.addEventListener("wheel", event => {
         if (!event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !event.deltaY) return;

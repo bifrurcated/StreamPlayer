@@ -47,7 +47,7 @@
   let seekTo;
   let playing = false;
   let lastSnapshot;
-  let watchArrowKeys = false;
+  let watchKeys = false;
   let sentAt = 0;
   const chat = document.getElementById("chat");
   const picker = document.getElementById("seven-picker");
@@ -290,6 +290,8 @@
     if (origin === "https://player.twitch.tv" && videoFrame && source === videoFrame.contentWindow) {
       if (data?.type === "watch-arrow" && (data.direction === 1 || data.direction === -1)) {
         emit("watch-arrow", {direction:data.direction});
+      } else if (data?.type === "watch-pause") {
+        emit("watch-pause");
       } else if (data?.type === "watch-wheel" && Number.isFinite(data.delta)) {
         emit("watch-wheel", {delta:data.delta});
       }
@@ -438,23 +440,29 @@
     host.postMessage({ type, generation: selection?.generation ?? 0, ...data });
 
   const playerArea = document.getElementById("player");
-  function syncWatchArrowKeys() {
+  function syncWatchKeys() {
     const frame = playerArea.querySelector("iframe");
     if (frame?.src.startsWith("https://player.twitch.tv/")) {
-      frame.contentWindow?.postMessage({type:"watch-arrow-keys", enabled:watchArrowKeys}, "https://player.twitch.tv");
+      frame.contentWindow?.postMessage({type:"watch-keys", enabled:watchKeys}, "https://player.twitch.tv");
     }
   }
 
   playerArea.addEventListener("load", event => {
-    if (event.target.matches?.("iframe")) syncWatchArrowKeys();
+    if (event.target.matches?.("iframe")) syncWatchKeys();
   }, true);
   document.addEventListener("keydown", event => {
-    if (!watchArrowKeys || !event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
-        (event.key !== "ArrowDown" && event.key !== "ArrowUp") ||
+    if (!watchKeys || !event.isTrusted || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
         (!playerArea.contains(event.target) && event.target !== document.body && event.target !== document.documentElement) ||
         event.target.closest?.("input,textarea,select,[contenteditable],[role=slider],[role=menu],[role=listbox],[role=combobox]")) return;
+    const space = event.key === " ";
+    if (space ? event.target.closest?.("button,a,[role=button],[role=link],[role=checkbox],[role=switch]") :
+        event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     event.preventDefault();
-    emit("watch-arrow", {direction:event.key === "ArrowDown" ? 1 : -1});
+    if (space) {
+      if (!event.repeat) emit("watch-pause");
+    } else {
+      emit("watch-arrow", {direction:event.key === "ArrowDown" ? 1 : -1});
+    }
   }, true);
 
   playerArea.addEventListener("wheel", event => {
@@ -475,8 +483,25 @@
     return typeof value === "number" && Number.isFinite(value) ? value : null;
   }
 
+  function applyPendingSeek() {
+    if (seekTo === undefined || !selection?.video || !matchesSelection()) return;
+    const duration = finite(player.getDuration());
+    if (duration === null || duration <= 0) return;
+    const target = Math.min(seekTo, duration);
+    const position = finite(player.getCurrentTime());
+    seekTo = undefined;
+    if (position === null || Math.abs(position - target) > 0.1) player.seek(target);
+    return target;
+  }
+
+  function twitchTime(seconds) {
+    const total = Math.floor(seconds);
+    return Math.floor(total / 3600) + "h" + Math.floor(total / 60) % 60 + "m" + total % 60 + "s";
+  }
+
   function reportState() {
     if (!matchesSelection()) return;
+    const requestedPosition = applyPendingSeek();
     const stats = player.getPlaybackStats() || {};
     const qualities = (player.getQualities() || []).map(q => {
       if (typeof q === "string") return { name: q, group: q };
@@ -486,7 +511,7 @@
       generation: selection.generation,
       channel: selection.channel || "", video: selection.video || "",
       playing, paused: player.isPaused(),
-      position: selection.video ? finite(player.getCurrentTime()) ?? 0 : 0,
+      position: selection.video ? (seekTo ?? requestedPosition ?? finite(player.getCurrentTime()) ?? 0) : 0,
       duration: selection.video ? finite(player.getDuration()) ?? 0 : 0,
       quality: player.getQuality() || "", qualities,
       volume: finite(player.getVolume()) ?? volume, muted: player.getMuted(),
@@ -524,7 +549,7 @@
     if (selection.channel) options.channel = selection.channel;
     else {
       options.video = selection.video;
-      if (selection.start) options.time = Math.floor(selection.start) + "s";
+      if (selection.start) options.time = twitchTime(selection.start);
     }
     player = new Twitch.Player("player", options);
     setInterval(reportState, 500);
@@ -549,10 +574,6 @@
         playing = name === "playing";
         if (playing || name === "ended" || name === "blocked" || name === "offline") {
           clearTimeout(restoreTimer);
-        }
-        if (selection.video && seekTo !== undefined && playing) {
-          if (Math.abs(player.getCurrentTime() - seekTo) > 1) player.seek(seekTo);
-          seekTo = undefined;
         }
         // A pause requested while preparing/switching must survive autoplay.
         if (playing && wantPaused) {
@@ -643,8 +664,8 @@
         if (selection && selection.generation !== data.generation) closePicker();
         selection = { channel, video, generation: data.generation,
           start: Math.max(0, finite(data.start) ?? 0) };
-        watchArrowKeys = data.type === "open" && data.watchArrowKeys === true;
-        syncWatchArrowKeys();
+        watchKeys = data.type === "open" && data.watchKeys === true;
+        syncWatchKeys();
         document.body.classList.toggle("chat-only", data.type === "open-chat");
         showChat(data.chat === true);
         if (data.type !== "open") return;
@@ -664,9 +685,9 @@
         emit("command-received", { command: data.type });
       }
       switch (data.type) {
-        case "watch-arrow-keys":
-          watchArrowKeys = data.enabled === true;
-          syncWatchArrowKeys();
+        case "watch-keys":
+          watchKeys = data.enabled === true;
+          syncWatchKeys();
           break;
         case "seven":
           if (Array.isArray(data.items) && data.channel === selection?.channel) {
@@ -718,7 +739,7 @@
         case "seek":
           if (selection.video && finite(data.seconds) !== null) {
             seekTo = Math.max(0, data.seconds);
-            if (matchesSelection()) { player.seek(seekTo); seekTo = undefined; }
+            reportState();
           }
           break;
         case "quality":

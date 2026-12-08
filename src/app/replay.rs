@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct Replay {
-    pub messages: VecDeque<ChatMessage>,
+    messages: VecDeque<ChatMessage>,
+    previous_messages: VecDeque<ChatMessage>,
     pub position_ms: i64,
     pub loading: bool,
     pub done: bool,
@@ -15,8 +16,23 @@ pub(super) struct Replay {
     seek_started: Option<Instant>,
 }
 
+const VISIBLE_MESSAGES: usize = 160;
+
 impl Replay {
+    pub fn clear(&mut self) {
+        self.messages.clear();
+        self.previous_messages.clear();
+        self.reset(0);
+    }
+
     pub fn reset(&mut self, at: i64) {
+        let end = self.visible_end();
+        if end > 0 {
+            self.previous_messages = self
+                .messages
+                .drain(end.saturating_sub(VISIBLE_MESSAGES)..end)
+                .collect();
+        }
         self.generation = self.generation.wrapping_add(1);
         self.messages.clear();
         self.position_ms = at;
@@ -27,12 +43,47 @@ impl Replay {
         self.done = false;
     }
 
-    fn track(&mut self, observed: i64) {
+    fn visible_end(&self) -> usize {
+        self.messages
+            .partition_point(|message| message.at_ms <= self.position_ms)
+    }
+
+    pub fn visible_messages(&self) -> impl ExactSizeIterator<Item = &ChatMessage> {
+        let end = self.visible_end();
+        let (messages, end) = if end > 0 {
+            (&self.messages, end)
+        } else {
+            (&self.previous_messages, self.previous_messages.len())
+        };
+        messages.range(end.saturating_sub(VISIBLE_MESSAGES)..end)
+    }
+
+    fn retire_previous_messages(&mut self) {
         if self
-            .seek_started
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
-            && (observed - self.position_ms).abs() > 2_000
+            .messages
+            .front()
+            .is_some_and(|msg| msg.at_ms <= self.position_ms)
+            || (self.done && self.messages.is_empty())
         {
+            self.previous_messages.clear();
+        }
+    }
+
+    pub fn playback_position(&self, observed: Option<f64>) -> f64 {
+        observed
+            .filter(|&seconds| seconds.is_finite() && seconds >= 0.)
+            .filter(|&seconds| !self.waiting_for_seek((seconds * 1000.).round() as i64))
+            .unwrap_or(self.position_ms.max(0) as f64 / 1000.)
+    }
+
+    fn waiting_for_seek(&self, observed: i64) -> bool {
+        self.seek_started
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+            && observed.abs_diff(self.position_ms) > 2_000
+    }
+
+    fn track(&mut self, observed: i64) {
+        if self.waiting_for_seek(observed) {
             return;
         }
         self.seek_started = None;
@@ -40,6 +91,7 @@ impl Replay {
             self.reset(observed);
         }
         self.position_ms = observed;
+        self.retire_previous_messages();
     }
 
     fn request(&mut self) -> Option<(u64, u64)> {
@@ -83,11 +135,12 @@ impl Replay {
                 while self.messages.len() > 600
                     && self
                         .messages
-                        .get(160)
+                        .get(VISIBLE_MESSAGES)
                         .is_some_and(|m| m.at_ms < self.position_ms)
                 {
                     self.messages.pop_front();
                 }
+                self.retire_previous_messages();
             }
             Err(error) => self.error = Some(error),
         }
@@ -145,6 +198,92 @@ mod tests {
             SeekTarget::Position(59_000)
         );
     }
+    #[test]
+    fn switching_engines_keeps_the_seek_target_until_the_new_player_catches_up() {
+        let mut replay = Replay::default();
+        replay.reset(83_250);
+        assert_eq!(replay.playback_position(None), 83.25);
+        assert_eq!(replay.playback_position(Some(0.)), 83.25);
+        replay.track(0);
+        assert_eq!(replay.position_ms, 83_250);
+        replay.track(83_500);
+        assert_eq!(replay.playback_position(Some(84.)), 84.);
+        assert_eq!(replay.playback_position(None), 83.5);
+    }
+
+    #[test]
+    fn replay_keeps_visible_chat_until_new_messages_are_visible() {
+        fn message(id: &str, at_ms: i64) -> ChatMessage {
+            ChatMessage {
+                id: id.into(),
+                at_ms,
+                user: "viewer".into(),
+                user_id: String::new(),
+                badges: vec![],
+                reply_author: None,
+                color: None,
+                text: id.into(),
+                fragments: vec![],
+            }
+        }
+        let visible = |replay: &Replay| {
+            replay
+                .visible_messages()
+                .map(|msg| msg.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut replay = Replay::default();
+        replay.reset(12_000);
+        let (initial, _) = replay.request().unwrap();
+        replay.receive(
+            initial,
+            Ok(ReplayPage {
+                messages: vec![message("visible", 11_000), message("future", 15_000)],
+                end_of_chat: false,
+            }),
+        );
+        let (old, _) = {
+            replay.track(14_000);
+            replay.request().unwrap()
+        };
+        replay.reset(25_000);
+        replay.reset(27_000);
+        assert_eq!(visible(&replay), ["visible"]);
+        replay.receive(old, Err("outdated".into()));
+        let (new, _) = replay.request().unwrap();
+        replay.receive(
+            new,
+            Ok(ReplayPage {
+                messages: vec![message("new", 28_000)],
+                end_of_chat: false,
+            }),
+        );
+        assert_eq!(visible(&replay), ["visible"]);
+        replay.track(28_000);
+        assert_eq!(visible(&replay), ["new"]);
+        replay.reset(40_000);
+        let (empty, _) = replay.request().unwrap();
+        replay.receive(
+            empty,
+            Ok(ReplayPage {
+                messages: vec![],
+                end_of_chat: true,
+            }),
+        );
+        assert!(visible(&replay).is_empty());
+        replay.reset(12_000);
+        let (other, _) = replay.request().unwrap();
+        replay.receive(
+            other,
+            Ok(ReplayPage {
+                messages: vec![message("recent", 12_000)],
+                end_of_chat: false,
+            }),
+        );
+        replay.clear();
+        assert!(visible(&replay).is_empty());
+    }
+
     #[test]
     fn seeking_discards_old_response_and_pause_does_not_refetch() {
         let mut state = Replay::default();

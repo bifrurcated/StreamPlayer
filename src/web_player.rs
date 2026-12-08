@@ -58,6 +58,7 @@ pub enum PlayerEvent {
     ChatWidth { width: f32, finished: bool },
     WatchWheel(f32),
     WatchArrow(i8),
+    WatchPause,
     OpenViewerChat,
     CommunityEmotes(bool),
     EmoteUsed(String),
@@ -180,7 +181,7 @@ struct Host {
     bridge_ready: Cell<bool>,
     bridge_language: Cell<Option<&'static str>>,
     chat_visible: Cell<bool>,
-    watch_arrow_keys: Cell<bool>,
+    watch_keys: Cell<bool>,
     surface: Surface,
     chat_width: Cell<f32>,
     video_width_share: Cell<Option<f32>>,
@@ -251,7 +252,7 @@ impl WebPlayer {
             bridge_ready: Cell::new(false),
             bridge_language: Cell::new(None),
             chat_visible: Cell::new(surface != Surface::Player),
-            watch_arrow_keys: Cell::new(false),
+            watch_keys: Cell::new(false),
             surface,
             chat_width: Cell::new(crate::preferences::DEFAULT_CHAT_WIDTH),
             video_width_share: Cell::new(None),
@@ -391,11 +392,11 @@ impl crate::playback::Playback for WebPlayer {
         self.host.visible.set(visible);
         self.host.layout()
     }
-    fn set_watch_arrow_keys(&self, enabled: bool) -> Result<()> {
-        if enabled != self.host.watch_arrow_keys.get() {
+    fn set_watch_keys(&self, enabled: bool) -> Result<()> {
+        if enabled != self.host.watch_keys.get() {
             self.host
-                .command("watch-arrow-keys", json!({"enabled":enabled}), false)?;
-            self.host.watch_arrow_keys.set(enabled);
+                .command("watch-keys", json!({"enabled":enabled}), false)?;
+            self.host.watch_keys.set(enabled);
         }
         Ok(())
     }
@@ -518,7 +519,7 @@ impl Host {
             let mut cmd = json!({"type":"open", "generation":s.generation, "volume":self.volume.get()/100.0, "muted":self.muted.get(), "paused":self.hold() || !s.wants_play, "chat":self.chat_visible.get()});
             cmd["type"] = json!(match self.surface { Surface::Player => "open", Surface::Chat => "open-chat" });
             cmd["chatWidth"] = json!(self.chat_width.get());
-            cmd["watchArrowKeys"] = json!(self.watch_arrow_keys.get());
+            cmd["watchKeys"] = json!(self.watch_keys.get());
             match &s.source {
                 Source::Channel(login) => cmd["channel"]=json!(login),
                 Source::Video(id, seconds) => { cmd["video"]=json!(id); cmd["start"]=json!(seconds); }
@@ -560,7 +561,8 @@ impl Host {
             .as_ref()
             .is_some_and(|s| s.wants_play)
             && !self.hold();
-        self.command(if play { "play" } else { "pause" }, json!({}), true)
+        // The wrapper can record the intent before the Twitch SDK is ready.
+        self.command(if play { "play" } else { "pause" }, json!({}), false)
     }
     fn sync_audio(&self) -> Result<()> {
         self.command(
@@ -611,20 +613,27 @@ impl Host {
             Source::Video(v, _) => (None, Some(v.as_str())),
             Source::Clip(_) => (None, None),
         };
-        if matches!(kind, "watch-wheel" | "watch-arrow") {
+        if matches!(kind, "watch-wheel" | "watch-arrow" | "watch-pause") {
             if self.surface == Surface::Player
                 && self.page.bundled()
                 && (channel.is_some() || video.is_some())
             {
-                if kind == "watch-arrow" {
-                    if let Some(direction @ (-1 | 1)) = value["direction"].as_i64() {
-                        self.emit(PlayerEvent::WatchArrow(direction as i8));
+                match kind {
+                    "watch-pause" if self.watch_keys.get() => self.emit(PlayerEvent::WatchPause),
+                    "watch-arrow" if self.watch_keys.get() => {
+                        if let Some(direction @ (-1 | 1)) = value["direction"].as_i64() {
+                            self.emit(PlayerEvent::WatchArrow(direction as i8));
+                        }
                     }
-                } else if let Some(delta) = value["delta"]
-                    .as_f64()
-                    .filter(|d| d.is_finite() && *d != 0.)
-                {
-                    self.emit(PlayerEvent::WatchWheel(delta.clamp(-600., 600.) as f32));
+                    "watch-wheel" => {
+                        if let Some(delta) = value["delta"]
+                            .as_f64()
+                            .filter(|d| d.is_finite() && *d != 0.)
+                        {
+                            self.emit(PlayerEvent::WatchWheel(delta.clamp(-600., 600.) as f32));
+                        }
+                    }
+                    _ => {}
                 }
             }
             return Ok(());

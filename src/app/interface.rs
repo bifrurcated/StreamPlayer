@@ -621,8 +621,40 @@ fn clock(seconds: f64) -> String {
     }
 }
 
+fn watch_keyboard_available(ctx: &egui::Context) -> bool {
+    !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open())
+}
+
+fn watch_space_pressed(ctx: &egui::Context) -> bool {
+    if !watch_keyboard_available(ctx) {
+        return false;
+    }
+    ctx.input_mut(|input| {
+        if !input.focused {
+            return false;
+        }
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: egui::Key::Space,
+                pressed: true,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+                ..
+            } = event
+            {
+                pressed |= !repeat;
+                false
+            } else {
+                true
+            }
+        });
+        pressed
+    })
+}
+
 fn arrow_steps(ctx: &egui::Context, forward: egui::Key, backward: egui::Key) -> i64 {
-    if ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
+    if !watch_keyboard_available(ctx) {
         return 0;
     }
     ctx.input_mut(|input| {
@@ -684,6 +716,44 @@ fn watch_arrows_ease_each_step_and_discard_pending_scroll_on_reversal_or_at_an_e
     assert_eq!(scroll.remaining, -64.);
     scroll.stop_at_edge(0., 640.);
     assert_eq!(scroll.advance(1. / 60.), 0.);
+}
+
+#[test]
+fn a_held_space_toggles_once_and_focused_text_keeps_the_key() {
+    let ctx = egui::Context::default();
+    let frame = |pressed: bool, editor: bool| {
+        let mut toggled = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: Some(egui::Key::Space),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let text = ui.text_edit_singleline(&mut String::new());
+                    if editor {
+                        text.request_focus();
+                    } else {
+                        text.surrender_focus();
+                    }
+                    toggled = watch_space_pressed(ctx);
+                });
+            },
+        );
+        toggled
+    };
+    assert!(frame(true, false));
+    assert!(!frame(true, false));
+    assert!(!frame(false, false));
+    assert!(!frame(true, true));
+    assert!(!frame(false, true));
+    assert!(frame(true, false));
 }
 
 #[test]
@@ -1250,7 +1320,18 @@ impl Desk {
                 self.seek_buttons(ui, forward);
             });
         }
-        if self.state.media_open && !self.browse.popup && self.player_settings.is_none() {
+        if self.watch_shortcuts_allowed() {
+            if watch_space_pressed(ui.ctx()) {
+                let result = self.toggle_pause();
+                self.report(result);
+            }
+            if self.fullscreen || self.prefs.theater {
+                let steps = arrow_steps(ui.ctx(), egui::Key::ArrowUp, egui::Key::ArrowDown);
+                if steps != 0 {
+                    let result = self.adjust_volume(steps);
+                    self.report(result);
+                }
+            }
             let offset = arrow_steps(ui.ctx(), egui::Key::ArrowRight, egui::Key::ArrowLeft) * 5;
             if offset != 0 {
                 let result = self.seek_relative(offset);
@@ -1805,6 +1886,13 @@ impl Desk {
         });
     }
 
+    pub(super) fn watch_shortcuts_allowed(&self) -> bool {
+        self.page == Page::Watch
+            && self.state.media_open
+            && !self.multistream.active
+            && self.can_scroll_watch_with_arrows()
+    }
+
     fn can_scroll_watch_with_arrows(&self) -> bool {
         !self.browse.popup && self.browse.after_login.is_none() && self.player_settings.is_none()
     }
@@ -1918,6 +2006,14 @@ impl Desk {
             && !audio
             && video.width() >= minimum.x
             && video.height() >= minimum.y;
+        if native && visible && self.watch_shortcuts_allowed() {
+            let click = ui.interact(video, ui.id().with("video-play-pause"), Sense::click());
+            if click.clicked_by(egui::PointerButton::Primary) {
+                click.surrender_focus();
+                let result = self.toggle_pause();
+                self.report(result);
+            }
+        }
         let connecting = visible
             && native
             && !self.state.playing
@@ -2011,17 +2107,16 @@ impl Desk {
             ui.add(egui::Label::new(RichText::new(error).color(FAINT)).wrap());
         }
         let replay = &self.state.replay;
-        let end = replay
-            .messages
-            .partition_point(|msg| msg.at_ms <= replay.position_ms);
-        if end == 0 {
-            if replay.error.is_none() {
-                if replay.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        secondary(ui, crate::i18n::text("Загружаем чат записи…"));
-                    });
-                } else if replay.done && replay.messages.is_empty() {
+        let messages = replay.visible_messages();
+        if messages.len() == 0 && replay.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                secondary(ui, crate::i18n::text("Загружаем чат записи…"));
+            });
+        }
+        if messages.len() == 0 {
+            if replay.error.is_none() && !replay.loading {
+                if replay.done {
                     secondary(ui, crate::i18n::text("В этой части записи нет сообщений."));
                 } else {
                     secondary(ui, crate::i18n::text("К этому моменту сообщений пока нет."));
@@ -2034,7 +2129,7 @@ impl Desk {
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for msg in replay.messages.range(end.saturating_sub(160)..end) {
+                for msg in messages {
                     chat_message(
                         ui,
                         msg,
@@ -2382,12 +2477,12 @@ impl eframe::App for Desk {
                 self.report(result);
             }
         }
+        let single_watch = self.page == Page::Watch && !self.multistream.active;
         self.window
-            .set_video_mouse_input(self.prefs.engine != Engine::Hls || video_clip.is_none());
-        let watch_arrow_keys =
-            video_clip.is_some() && self.page == Page::Watch && self.can_scroll_watch_with_arrows();
+            .set_video_mouse_input(self.prefs.engine != Engine::Hls || !single_watch);
+        let watch_keys = video.is_some() && self.watch_shortcuts_allowed();
         if let Some(player) = &self.player {
-            let result = player.set_watch_arrow_keys(watch_arrow_keys);
+            let result = player.set_watch_keys(watch_keys);
             self.report(result);
         }
         let clip_dialog = (self.page == Page::Channel && self.channel_tab == ChannelTab::Clips)
