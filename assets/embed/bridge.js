@@ -667,7 +667,7 @@
         watchKeys = data.type === "open" && data.watchKeys === true;
         syncWatchKeys();
         document.body.classList.toggle("chat-only", data.type === "open-chat");
-        showChat(data.chat === true);
+        showChat(data.type === "open-chat");
         if (data.type !== "open") return;
         wantPaused = data.paused === true;
         if (finite(data.volume) !== null) volume = Math.min(1, Math.max(0, data.volume));
@@ -698,9 +698,6 @@
             if (changed) activeEmoteUrls = new Set(data.items.map(item => item[1]));
             setCommunity(data.enabled !== false, changed);
           }
-          break;
-        case "chat":
-          showChat(data.visible === true);
           break;
         case "audio":
           if (finite(data.volume) !== null) volume = Math.min(1, Math.max(0, data.volume));

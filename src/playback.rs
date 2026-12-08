@@ -52,18 +52,6 @@ pub trait Playback {
     fn set_watch_keys(&self, _enabled: bool) -> Result<()> {
         Ok(())
     }
-    fn set_web_chat(&self, _visible: bool) -> Result<()> {
-        Ok(())
-    }
-    fn set_chat_width(&self, _width: f32) -> Result<()> {
-        Ok(())
-    }
-    fn video_width_share(&self) -> Option<f32> {
-        None
-    }
-    fn set_web_emotes(&self, _catalog: serde_json::Value) -> Result<()> {
-        Ok(())
-    }
     fn resize_to_parent(&self, _visible: bool) -> Result<()> {
         Ok(())
     }

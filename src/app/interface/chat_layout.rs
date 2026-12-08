@@ -44,6 +44,30 @@ mod tests {
     }
 
     #[test]
+    fn focused_splitter_resizes_with_arrow_keys_and_limits() {
+        let ctx = egui::Context::default();
+        frame(&ctx, 1280., 320., 0., vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("watch-chat-splitter")));
+        frame(&ctx, 1280., 320., 0., vec![]);
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (key_pressed, width) in [
+            (egui::Key::ArrowLeft, 332.),
+            (egui::Key::ArrowRight, 308.),
+            (egui::Key::Home, 246.),
+            (egui::Key::End, 640.),
+        ] {
+            let (_, saved) = frame(&ctx, 1280., 320., 0., vec![key(key_pressed)]);
+            assert_eq!(saved, Some(width));
+        }
+    }
+
+    #[test]
     fn splitter_remains_outside_browser_and_preserves_drag_across_chat_modes() {
         let ctx = egui::Context::default();
         let initial = frame(&ctx, 1280., 320., 0., vec![]).0;
@@ -79,8 +103,7 @@ fn fit(width: f32, available: f32) -> f32 {
     width.clamp(minimum, maximum)
 }
 
-/// Reserve the entire splitter on the parent window. Both the mpv child HWND
-/// on its left and the optional Twitch chat/rewards HWND on its right stay outside it.
+/// Reserve the splitter on the parent window, outside the video and chat HWNDs.
 pub(super) fn show<R>(
     ctx: &egui::Context,
     preferred: f32,
@@ -139,7 +162,36 @@ pub(super) fn show<R>(
                     ctx.request_repaint();
                 }
             }
-            let active = grip.hovered() || grip.dragged();
+            grip.widget_info(|| {
+                egui::WidgetInfo::slider(true, width.into(), crate::i18n::text("Ширина чата"))
+            });
+            if grip.has_focus() {
+                ui.memory_mut(|memory| {
+                    memory.set_focus_lock_filter(
+                        id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                let next = ui.input_mut(|input| {
+                    let mut pressed = |key| input.consume_key(egui::Modifiers::NONE, key);
+                    match () {
+                        _ if pressed(egui::Key::ArrowLeft) => width + GRAB_WIDTH,
+                        _ if pressed(egui::Key::ArrowRight) => width - GRAB_WIDTH,
+                        _ if pressed(egui::Key::Home) => 246.,
+                        _ if pressed(egui::Key::End) => 640.,
+                        _ => width,
+                    }
+                });
+                if next != width {
+                    let next = fit(next, available).round().clamp(246., 640.);
+                    commit = Some(next);
+                    ctx.request_repaint();
+                }
+            }
+            let active = grip.hovered() || grip.dragged() || grip.has_focus();
             ui.painter().rect_filled(rail, 0., RAIL);
             let handle =
                 Rect::from_center_size(rail.center(), egui::vec2(2., rail.height().min(34.)));

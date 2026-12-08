@@ -55,7 +55,6 @@ pub struct PlaybackState {
 
 #[derive(Clone, Debug)]
 pub enum PlayerEvent {
-    ChatWidth { width: f32, finished: bool },
     WatchWheel(f32),
     WatchArrow(i8),
     WatchPause,
@@ -180,11 +179,8 @@ struct Host {
     generation: Cell<u64>,
     bridge_ready: Cell<bool>,
     bridge_language: Cell<Option<&'static str>>,
-    chat_visible: Cell<bool>,
     watch_keys: Cell<bool>,
     surface: Surface,
-    chat_width: Cell<f32>,
-    video_width_share: Cell<Option<f32>>,
     web_emotes: RefCell<Option<Value>>,
     failed: Cell<bool>,
     visible: Cell<bool>,
@@ -251,11 +247,8 @@ impl WebPlayer {
             generation: Cell::new(0),
             bridge_ready: Cell::new(false),
             bridge_language: Cell::new(None),
-            chat_visible: Cell::new(surface != Surface::Player),
             watch_keys: Cell::new(false),
             surface,
-            chat_width: Cell::new(crate::preferences::DEFAULT_CHAT_WIDTH),
-            video_width_share: Cell::new(None),
             web_emotes: RefCell::default(),
             failed: Cell::new(false),
             visible: Cell::new(true),
@@ -277,6 +270,12 @@ impl WebPlayer {
         self.host.bridge_ready.get() && !self.host.failed.get()
     }
 
+    pub(crate) fn set_web_emotes(&self, catalog: Value) -> Result<()> {
+        self.host.command("seven", catalog.clone(), false)?;
+        self.host.web_emotes.replace(Some(catalog));
+        Ok(())
+    }
+
     pub fn open_clip(&self, id: &str) -> Result<()> {
         anyhow::ensure!(
             (1..=160).contains(&id.len())
@@ -293,7 +292,6 @@ impl WebPlayer {
         let h = &self.host;
         let generation = h.generation.get().wrapping_add(1);
         h.generation.set(generation);
-        h.video_width_share.set(None);
         h.events.borrow_mut().clear();
         h.selected
             .replace(Some(Selection::new(source, generation, h.hold())));
@@ -309,17 +307,8 @@ impl WebPlayer {
 }
 
 impl crate::playback::Playback for WebPlayer {
-    fn video_width_share(&self) -> Option<f32> {
-        self.host.video_width_share.get()
-    }
-
-    fn set_chat_width(&self, width: f32) -> Result<()> {
-        if self.host.surface == Surface::Player && self.host.chat_width.get() != width {
-            self.host
-                .command("chat-width", json!({"width":width}), false)?;
-            self.host.chat_width.set(width);
-        }
-        Ok(())
+    fn initializing(&self) -> bool {
+        !self.host.bridge_ready.get() && !self.host.failed.get()
     }
     fn open_channel(&self, channel: &str) -> Result<()> {
         ensure!(
@@ -398,22 +387,6 @@ impl crate::playback::Playback for WebPlayer {
                 .command("watch-keys", json!({"enabled":enabled}), false)?;
             self.host.watch_keys.set(enabled);
         }
-        Ok(())
-    }
-    fn set_web_chat(&self, visible: bool) -> Result<()> {
-        if visible != self.host.chat_visible.get() {
-            self.host
-                .command("chat", json!({"visible":visible}), false)?;
-            self.host.chat_visible.set(visible);
-            if !visible {
-                self.host.video_width_share.set(None);
-            }
-        }
-        Ok(())
-    }
-    fn set_web_emotes(&self, catalog: Value) -> Result<()> {
-        self.host.command("seven", catalog.clone(), false)?;
-        self.host.web_emotes.replace(Some(catalog));
         Ok(())
     }
     fn set_minimized(&self, minimized: bool, pause_policy: bool) -> Result<()> {
@@ -516,9 +489,8 @@ impl Host {
     }
     fn send_selection(&self) -> Result<()> {
         let open = self.selected.borrow().as_ref().map(|s| {
-            let mut cmd = json!({"type":"open", "generation":s.generation, "volume":self.volume.get()/100.0, "muted":self.muted.get(), "paused":self.hold() || !s.wants_play, "chat":self.chat_visible.get()});
+            let mut cmd = json!({"type":"open", "generation":s.generation, "volume":self.volume.get()/100.0, "muted":self.muted.get(), "paused":self.hold() || !s.wants_play});
             cmd["type"] = json!(match self.surface { Surface::Player => "open", Surface::Chat => "open-chat" });
-            cmd["chatWidth"] = json!(self.chat_width.get());
             cmd["watchKeys"] = json!(self.watch_keys.get());
             match &s.source {
                 Source::Channel(login) => cmd["channel"]=json!(login),
@@ -594,7 +566,6 @@ impl Host {
             self.bridge_ready.set(true);
             self.bridge_language.set(None);
             self.sync_language()?;
-            self.video_width_share.set(None);
             self.ctx.request_repaint();
             diagnostics::log(
                 json!({"event":"web-bridgeReady","pid":self.browser.borrow().as_ref().map(|b|b.pid)}),
@@ -638,33 +609,8 @@ impl Host {
             }
             return Ok(());
         }
-        if kind == "video-width" {
-            if self.surface == Surface::Player && channel.is_some() && self.chat_visible.get() {
-                if let Some(share) = value["share"]
-                    .as_f64()
-                    .filter(|share| *share > 0. && *share <= 1.)
-                {
-                    if self.video_width_share.replace(Some(share as f32)) != Some(share as f32) {
-                        self.ctx.request_repaint();
-                    }
-                }
-            }
-            return Ok(());
-        }
-        if matches!(kind, "chat-width" | "chat-width-preview") {
-            if self.surface == Surface::Player && channel.is_some() && self.chat_visible.get() {
-                if let Some(width) = value["width"].as_u64().filter(|n| (246..=640).contains(n)) {
-                    self.chat_width.set(width as f32);
-                    self.emit(PlayerEvent::ChatWidth {
-                        width: width as f32,
-                        finished: kind == "chat-width",
-                    });
-                }
-            }
-            return Ok(());
-        }
         if kind == "community-emotes" {
-            if self.page.bundled() && channel.is_some() && self.chat_visible.get() {
+            if self.surface == Surface::Chat && channel.is_some() {
                 if let Some(enabled) = value["enabled"].as_bool() {
                     self.emit(PlayerEvent::CommunityEmotes(enabled));
                 }
@@ -672,7 +618,7 @@ impl Host {
             return Ok(());
         }
         if matches!(kind, "emote-used" | "retry-community-emotes") {
-            if self.page.bundled() && channel.is_some() && self.chat_visible.get() {
+            if self.surface == Surface::Chat && channel.is_some() {
                 if kind == "retry-community-emotes" {
                     self.emit(PlayerEvent::RetryCommunityEmotes);
                 } else if let Some(url) = value["url"].as_str() {
@@ -689,7 +635,7 @@ impl Host {
             return Ok(());
         }
         if kind == "viewer-login" {
-            if self.page.bundled() && channel.is_some() && self.chat_visible.get() {
+            if self.surface == Surface::Chat && channel.is_some() {
                 self.emit(PlayerEvent::OpenViewerChat);
             }
             return Ok(());

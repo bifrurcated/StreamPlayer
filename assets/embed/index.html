@@ -17,16 +17,10 @@
       color:#b8b5c0; background:#0e0e10; font:14px "Segoe UI", sans-serif; pointer-events:none;
     }
     #player[data-loading]::after { content:attr(data-loading-label); }
-    #chat-loading { inset:0 0 41px 12px; background:#18181b; }
+    #chat-loading { inset:0 0 41px 0; background:#18181b; }
     #chat-loading[hidden] { display:none; }
     #player > .clip-frame { width: 100%; height: 100%; }
-    #chat { box-sizing:border-box; flex:none; width:clamp(246px, var(--chat-width, 320px), calc(100% - 400px)); padding-left:12px; display:flex; flex-direction:column; background:#18181b; }
-    #chat-resize { position:absolute; z-index:2; inset:0 auto 0 0; width:12px; background:#1f1f23; cursor:col-resize; touch-action:none; }
-    #chat-resize::after { content:""; position:absolute; top:50%; left:50%; width:3px; height:34px; transform:translate(-50%,-50%); border-radius:2px; background:#62626b; }
-    #chat-resize:hover::after, #chat-resize:focus-visible::after, body.chat-dragging #chat-resize::after { background:#bf94ff; }
-    #chat-resize:focus-visible { outline:1px solid #bf94ff; outline-offset:-1px; }
-    body.chat-dragging { cursor:col-resize; user-select:none; }
-    body.chat-dragging iframe { pointer-events:none; }
+    #chat { width:100%; height:100%; display:flex; flex-direction:column; background:#18181b; }
     #chat[hidden] { display: none; }
     #chat { position: relative; font: 14px "Segoe UI", sans-serif; color:#efeff1; container-type:size; }
     #chat-tools { order:2; position:relative; flex:none; padding:6px 8px; border-top:1px solid #38383f; }
@@ -90,21 +84,12 @@
     #seven-items .emote-tile[data-failed]::before { content:"…"; position:absolute; top:8px; color:#afafba; }
     #seven-more { height:1px; }
     #chat iframe { order:1; width: 100%; flex: 1; min-height: 0; }
-    @media (max-width: 699px) {
-      body { flex-direction: column; }
-      #player { flex:1; min-height:0; }
-      #chat { width:100%; height:48%; min-height:0; padding-left:0; }
-      #chat-resize { display:none; }
-    }
     iframe { display: block; border: 0; color-scheme:dark; background:#0e0e10; }
-    body.chat-only :is(#player,#chat-resize) { display:none; }
-    body.chat-only #chat { width:100%; height:100%; min-height:0; padding-left:0; }
+    body.chat-only #player { display:none; }
   </style>
-  <script defer src="./chat-layout.js"></script>
   <script defer src="./bridge.js"></script>
 </head>
 <body><div id="player"></div><aside id="chat" hidden aria-label="Чат Twitch">
-  <div id="chat-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="chat" aria-label="Ширина чата" aria-valuemin="246" aria-valuemax="640" aria-valuenow="320" title="Ширина чата · перетащите или используйте стрелки"></div>
   <p id="chat-notice" hidden role="status"></p>
   <div id="chat-loading" hidden role="status">Подключаем чат…</div>
   <footer id="chat-tools">

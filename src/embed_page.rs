@@ -11,7 +11,6 @@ use url::Url;
 
 const HTML: &[u8] = include_bytes!("../assets/embed/index.html");
 const SCRIPT: &[u8] = include_bytes!("../assets/embed/bridge.js");
-const CHAT_LAYOUT: &[u8] = include_bytes!("../assets/embed/chat-layout.js");
 
 /// Owns the top-level document. Only the official Twitch iframe handles video traffic.
 pub struct EmbedPage {
@@ -252,9 +251,6 @@ fn serve(
         (true, Some("bridge.js")) if reader_html.is_none() => {
             ("200 OK", "text/javascript; charset=utf-8", SCRIPT)
         }
-        (true, Some("chat-layout.js")) if reader_html.is_none() => {
-            ("200 OK", "text/javascript; charset=utf-8", CHAT_LAYOUT)
-        }
         _ => ("404 Not Found", "text/plain", &b""[..]),
     };
     respond(&mut stream, status, mime, body, "no-store")
@@ -331,9 +327,6 @@ mod tests {
         let host = format!("localhost:{}", address.1);
         assert!(request(&host, url.path()).contains("./bridge.js"));
         assert!(request(&host, &format!("{}bridge.js", url.path())).contains("player.setChannel("));
-        assert!(
-            request(&host, &format!("{}chat-layout.js", url.path())).contains("setPointerCapture")
-        );
         assert!(request("example.com", url.path()).starts_with("HTTP/1.1 404"));
         assert!(request(&host, "/").starts_with("HTTP/1.1 404"));
         assert!(request(

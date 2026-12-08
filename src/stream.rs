@@ -14,7 +14,7 @@ use reqwest::{header, StatusCode};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -359,7 +359,8 @@ pub(crate) fn resolve_live_with_preview(
     })
 }
 
-pub fn resolve_live(client: &HlsClient, login: &str) -> Result<Vec<Variant>> {
+#[cfg(test)]
+fn resolve_live(client: &HlsClient, login: &str) -> Result<Vec<Variant>> {
     crate::network_retry::read(|| resolve(client, login, true))
 }
 
@@ -708,7 +709,6 @@ struct Shared {
     stop: Arc<AtomicBool>,
     finished: AtomicBool,
     archive_finished: AtomicBool,
-    edge: AtomicI64,
     status: Mutex<String>,
     download: Mutex<DownloadMonitor>,
     split_media: AtomicBool,
@@ -724,7 +724,6 @@ impl Shared {
             stop: Arc::new(AtomicBool::new(false)),
             finished: AtomicBool::new(false),
             archive_finished: AtomicBool::new(false),
-            edge: AtomicI64::new(0),
             status: Mutex::new(crate::i18n::text("Подключение…").into()),
             download: Mutex::default(),
             split_media: AtomicBool::new(true),
@@ -794,19 +793,13 @@ pub struct LiveSession {
     shared: Arc<Shared>,
 }
 impl LiveSession {
-    pub fn start(login: String, variant: Variant) -> Result<(Self, Feed)> {
-        Self::start_with_archive(login, variant, true)
-    }
-    pub fn start_with_archive(
-        login: String,
-        variant: Variant,
-        archive: bool,
-    ) -> Result<(Self, Feed)> {
+    #[cfg(test)]
+    fn start(login: String, variant: Variant) -> Result<(Self, Feed)> {
         Self::start_with_options(
             http_client(None)?,
             login,
             variant,
-            archive,
+            true,
             LiveDelivery::LowLatency,
         )
     }
@@ -895,12 +888,6 @@ impl LiveSession {
             .as_ref()
             .context(crate::i18n::text("Локальная история недоступна"))?
             .clip(end)
-    }
-    pub fn edge_ms(&self) -> Option<i64> {
-        match self.shared.edge.load(Ordering::Acquire) {
-            0 => None,
-            t => Some(t),
-        }
     }
     pub fn next_cached_start(&self, time: i64) -> Option<i64> {
         self.shared.archive.as_ref()?.next_start(time)
@@ -1045,7 +1032,6 @@ impl Pump {
                 break;
             }
             if received == 0 {
-                shared.edge.store(start, Ordering::Release);
                 shared.status(if shared.archive.is_some() {
                     crate::i18n::text("В эфире")
                 } else {
@@ -1070,7 +1056,6 @@ impl Pump {
             bail!("{}", crate::i18n::text("Пустой сегмент HLS"))
         }
         self.last_sender = target.map(|sub| sub.cancel);
-        shared.edge.store(start + s.duration, Ordering::Release);
         drop(body);
         // The parallel downloader already owns the entire segment. Reuse that
         // allocation when passing it to the archive writer.

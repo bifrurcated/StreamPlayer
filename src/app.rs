@@ -233,10 +233,9 @@ pub struct Desk {
     cleared_cache: Option<Reply<u64>>,
     window: VideoWindow,
     chat_window: VideoWindow,
-    hls_chat: Option<(String, Rc<WebPlayer>)>,
-    hls_chat_recovery: ChatRecovery,
+    live_chat: Option<(String, WebPlayer)>,
+    live_chat_recovery: ChatRecovery,
     drops: drops::Drops,
-    web_width_preview: Option<f32>,
     art: Artwork,
     logo: egui::TextureHandle,
     language_picker: Option<interface::LanguagePicker>,
@@ -379,10 +378,9 @@ impl Desk {
             cleared_cache: None,
             window,
             chat_window,
-            hls_chat: None,
-            hls_chat_recovery: ChatRecovery::default(),
+            live_chat: None,
+            live_chat_recovery: ChatRecovery::default(),
             drops: drops::Drops::default(),
-            web_width_preview: None,
             page: Page::Home,
             channel_tab: ChannelTab::Home,
             channel_media: ChannelMedia::default(),
@@ -464,10 +462,9 @@ impl Desk {
             player.restore_quality(quality)?;
         }
         if matches!(self.state.source, Source::Video(_)) {
-            self.state.replay.reset((start * 1000.).round() as i64);
+            self.state.replay.start_at((start * 1000.).round() as i64);
         }
         self.state.media_open = true;
-        self.state.web_emotes_dirty = true;
         crate::diagnostics::log(
             serde_json::json!({"event":"select","engine":self.prefs.engine,"channel":self.channel_login,
             "kind":if self.state.vod.is_some() {"video"} else {"live"},"reused":reused, "pid":player.browser_pid()}),
@@ -482,14 +479,17 @@ impl Desk {
         self.state.seek_storyboard_requested = false;
         self.state.seek_storyboard = None;
         self.state.media_epoch += 1;
+        self.state.finding_archive = false;
+        self.state.archive_available = false;
+        self.state.next_archive_check = Instant::now();
+        self.reset_player_state();
+    }
+    fn reset_player_state(&mut self) {
+        self.state.rewind_seconds = 0;
         self.state.playing = false;
         self.state.paused = false;
         self.state.recording_ended = false;
         self.state.media_open = false;
-        self.state.finding_archive = false;
-        self.state.archive_available = false;
-        self.state.next_archive_check = Instant::now();
-        self.state.rewind_seconds = 0;
         self.state.qualities.clear();
         self.state.quality.clear();
         self.drag_time = None;
@@ -498,7 +498,8 @@ impl Desk {
         let active = self.state.media_open;
         let start = self.position();
         let paused = self.state.paused;
-        self.stop_media();
+        self.close_player();
+        self.reset_player_state();
         self.player_settings = None;
         self.prefs.engine = engine;
         self.prefs.volume = self.prefs.volume.min(engine.max_volume());
@@ -530,7 +531,8 @@ impl Desk {
             && matches!(self.state.source, Source::Live)
         {
             let paused = self.state.paused;
-            self.stop_media();
+            self.close_player();
+            self.reset_player_state();
             self.play_selected(0.)?;
             self.restore_seek_pause(paused);
         } else if let Some(player) = &self.player {
@@ -539,33 +541,35 @@ impl Desk {
         Ok(())
     }
     fn stop_media(&mut self) {
+        self.reset_media_state();
+        self.close_player();
+    }
+    fn close_player(&mut self) {
         self.close_multistream();
         let result = self.window.dock();
         self.report(result);
-        self.reset_media_state();
-        self.hls_chat.take();
-        self.hls_chat_recovery = ChatRecovery::default();
-        self.web_width_preview = None;
         if let Some(player) = self.player.take() {
             let pid = player.browser_pid();
             drop(player);
             crate::diagnostics::log(serde_json::json!({"event":"media-closed","pid":pid}));
         }
     }
-    fn uses_chat_window(&self) -> bool {
-        self.page == Page::Channel || self.prefs.engine == Engine::Hls || !self.state.media_open
+    fn keep_live_chat(&self) -> bool {
+        let live = matches!(self.state.source, Source::Live);
+        self.page == Page::Channel && self.channel_tab == ChannelTab::Chat
+            || live && (self.page == Page::Watch || self.state.media_open)
     }
 
-    fn ensure_hls_chat(&mut self) -> Result<()> {
-        if self.hls_chat.is_none() {
+    fn ensure_live_chat(&mut self) -> Result<()> {
+        if self.live_chat.is_none() {
             let view = WebPlayer::new_chat(
                 self.chat_window.handle(),
                 self.ctx.clone(),
                 self.web_profile,
             )?;
-            self.hls_chat = Some((String::new(), Rc::new(view)));
+            self.live_chat = Some((String::new(), view));
         }
-        let (channel, view) = self.hls_chat.as_mut().unwrap();
+        let (channel, view) = self.live_chat.as_mut().unwrap();
         if channel != &self.channel_login {
             view.open_channel(&self.channel_login)?;
             channel.clone_from(&self.channel_login);
@@ -573,39 +577,40 @@ impl Desk {
         }
         Ok(())
     }
-    fn restore_hls_chat(&mut self) -> bool {
+    fn restore_live_chat(&mut self) -> bool {
         let now = Instant::now();
-        // Let the first native core load before starting a second media runtime.
-        if self.hls_chat.is_none() && self.player.as_ref().is_some_and(|p| p.initializing()) {
+        // A new chat waits for the initial player startup. An existing chat
+        // remains available while switching engines.
+        if self.live_chat.is_none() && self.player.as_ref().is_some_and(|p| p.initializing()) {
             return false;
         }
-        if !self.hls_chat_recovery.may_start(now) {
+        if !self.live_chat_recovery.may_start(now) {
             return false;
         }
-        if let Err(error) = self.ensure_hls_chat() {
-            self.hls_chat_failed(crate::i18n::format(
+        if let Err(error) = self.ensure_live_chat() {
+            self.live_chat_failed(crate::i18n::format(
                 "Не удалось открыть чат Twitch: {0}",
                 &[format!("{:#}", error)],
             ));
             return false;
         }
         if self
-            .hls_chat
+            .live_chat
             .as_ref()
             .is_some_and(|(_, view)| view.bridge_ready())
         {
-            self.hls_chat_recovery.connected(now);
+            self.live_chat_recovery.connected(now);
             return true;
         }
-        if self.hls_chat_recovery.startup_timed_out(now) {
-            self.hls_chat_failed(crate::i18n::text("Чат Twitch не успел подключиться").into());
+        if self.live_chat_recovery.startup_timed_out(now) {
+            self.live_chat_failed(crate::i18n::text("Чат Twitch не успел подключиться").into());
         }
         false
     }
 
-    fn hls_chat_failed(&mut self, message: String) {
-        self.hls_chat.take();
-        let delay = self.hls_chat_recovery.failed(Instant::now(), message);
+    fn live_chat_failed(&mut self, message: String) {
+        self.live_chat.take();
+        let delay = self.live_chat_recovery.failed(Instant::now(), message);
         self.ctx.request_repaint_after(delay.unwrap_or_default());
     }
 
@@ -636,8 +641,7 @@ impl Desk {
         self.report(playback);
     }
     fn refresh_channel(&mut self) {
-        self.hls_chat_recovery = ChatRecovery::default();
-        self.web_width_preview = None;
+        self.live_chat_recovery = ChatRecovery::default();
         self.state.viewers = None;
         self.state.viewer_refresh_pending = false;
         self.state.next_viewer_refresh = Instant::now() + Duration::from_secs(30);
@@ -915,8 +919,8 @@ impl Desk {
         self.web_profile = profile;
         let clip = self.clip_view.take().map(|(clip, _)| clip);
         self.drops = drops::Drops::default();
-        self.hls_chat.take();
-        self.hls_chat_recovery = ChatRecovery::default();
+        self.live_chat.take();
+        self.live_chat_recovery = ChatRecovery::default();
         self.state.web_emotes_dirty = true;
         if self.prefs.engine == Engine::Web {
             if self.state.media_open {
@@ -1172,10 +1176,10 @@ impl Desk {
             }
         }
         self.resume_viewer_page();
-        if let Some((_, chat)) = &self.hls_chat {
+        if let Some((_, chat)) = &self.live_chat {
             for event in chat.take_events() {
                 match event {
-                    PlayerEvent::WebViewFailed(error) => self.hls_chat_failed(error),
+                    PlayerEvent::WebViewFailed(error) => self.live_chat_failed(error),
                     PlayerEvent::OpenViewerChat => self.open_twitch_chat(),
                     PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
                     PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
@@ -1190,15 +1194,10 @@ impl Desk {
                     continue;
                 }
                 match ev {
-                    PlayerEvent::ChatWidth { width, finished } => {
-                        if finished {
-                            self.web_width_preview = None;
-                            self.save_chat_width(Some(width));
-                        } else {
-                            self.web_width_preview = Some(width);
-                        }
-                    }
                     PlayerEvent::OpenViewerChat => self.open_twitch_chat(),
+                    PlayerEvent::CommunityEmotes(_)
+                    | PlayerEvent::EmoteUsed(_)
+                    | PlayerEvent::RetryCommunityEmotes => {}
                     PlayerEvent::WatchWheel(delta)
                         if self.page == Page::Watch && !self.multistream.active =>
                     {
@@ -1218,9 +1217,6 @@ impl Desk {
                         self.report(result);
                     }
                     PlayerEvent::WatchArrow(_) | PlayerEvent::WatchPause => {}
-                    PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
-                    PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
-                    PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
                     PlayerEvent::Notice(message) => self.status = message,
                     PlayerEvent::Playing => {
                         self.state.recording_ended = false;

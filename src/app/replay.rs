@@ -38,14 +38,18 @@ impl Replay {
         }
         self.generation = self.generation.wrapping_add(1);
         self.messages.clear();
-        self.position_ms = at;
+        self.start_at(at);
         self.last_request_ms = None;
         self.retry_at = None;
         self.retry_attempts = 0;
-        self.seek_started = Some(Instant::now());
         self.loading = false;
         self.error = None;
         self.done = false;
+    }
+
+    pub fn start_at(&mut self, at: i64) {
+        self.position_ms = at;
+        self.seek_started = Some(Instant::now());
     }
 
     fn visible_end(&self) -> usize {
@@ -222,6 +226,38 @@ mod tests {
     fn switching_engines_keeps_the_seek_target_until_the_new_player_catches_up() {
         let mut replay = Replay::default();
         replay.reset(83_250);
+        let (generation, _) = replay.request().unwrap();
+        replay.receive(
+            generation,
+            Ok(ReplayPage {
+                messages: vec![message("visible", 82_000)],
+                end_of_chat: false,
+            }),
+        );
+        replay.track(86_000);
+        let (pending, _) = replay.request().unwrap();
+        replay.start_at(86_000);
+        assert_eq!(replay.visible_messages().next().unwrap().id, "visible");
+        assert_eq!(replay.in_flight, Some(pending));
+
+        replay.track(0);
+        assert_eq!(replay.playback_position(None), 86.);
+        assert_eq!(replay.visible_messages().next().unwrap().id, "visible");
+        replay.receive(
+            pending,
+            Ok(ReplayPage {
+                messages: vec![message("new", 86_500)],
+                end_of_chat: false,
+            }),
+        );
+        replay.track(86_500);
+        assert_eq!(replay.visible_messages().last().unwrap().id, "new");
+    }
+
+    #[test]
+    fn playback_position_waits_for_the_player_clock_to_reach_the_seek_target() {
+        let mut replay = Replay::default();
+        replay.reset(83_250);
         assert_eq!(replay.playback_position(None), 83.25);
         assert_eq!(replay.playback_position(Some(0.)), 83.25);
         replay.track(0);
@@ -231,21 +267,22 @@ mod tests {
         assert_eq!(replay.playback_position(None), 83.5);
     }
 
+    fn message(id: &str, at_ms: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            at_ms,
+            user: "viewer".into(),
+            user_id: String::new(),
+            badges: vec![],
+            reply_author: None,
+            color: None,
+            text: id.into(),
+            fragments: vec![],
+        }
+    }
+
     #[test]
     fn replay_keeps_visible_chat_until_new_messages_are_visible() {
-        fn message(id: &str, at_ms: i64) -> ChatMessage {
-            ChatMessage {
-                id: id.into(),
-                at_ms,
-                user: "viewer".into(),
-                user_id: String::new(),
-                badges: vec![],
-                reply_author: None,
-                color: None,
-                text: id.into(),
-                fragments: vec![],
-            }
-        }
         let visible = |replay: &Replay| {
             replay
                 .visible_messages()

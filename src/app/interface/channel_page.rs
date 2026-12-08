@@ -462,7 +462,7 @@ impl Desk {
             );
         }
         if self.channel_tab == ChannelTab::Chat {
-            return Some(self.hls_chat_panel(ui));
+            return Some(self.live_chat_panel(ui));
         }
         egui::ScrollArea::vertical()
             .id_salt(("channel-content", self.channel_tab as u8))

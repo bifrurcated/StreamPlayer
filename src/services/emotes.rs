@@ -15,6 +15,7 @@ const SET_TIMEOUT: Duration = Duration::from_secs(35);
 pub struct Emote {
     pub code: String,
     pub url: String,
+    #[cfg(test)]
     pub animated: bool,
 }
 
@@ -232,6 +233,7 @@ impl Services {
                 emotes.push(Emote {
                     code: code.to_owned(),
                     url: format!("https://cdn.7tv.app/emote/{id}/1x.webp"),
+                    #[cfg(test)]
                     animated: item["emote"]["flags"]["animated"]
                         .as_bool()
                         .unwrap_or(false),
@@ -277,6 +279,7 @@ fn bttv_items(data: &Value) -> impl Iterator<Item = Emote> + '_ {
         Some(Emote {
             code: item["code"].as_str()?.to_owned(),
             url: format!("https://cdn.betterttv.net/emote/{id}/2x.webp"),
+            #[cfg(test)]
             animated: item["animated"].as_bool() == Some(true)
                 || item["imageType"].as_str() == Some("gif"),
         })
@@ -307,10 +310,12 @@ fn ffz_items<'a>(data: &Value, sets: impl IntoIterator<Item = &'a Value>) -> Vec
         .flatten()
         .filter_map(|item| {
             let animated = image(&item["animated"]);
+            #[cfg(test)]
             let is_animated = animated.is_some();
             Some(Emote {
                 code: item["name"].as_str()?.to_owned(),
                 url: animated.or_else(|| image(&item["urls"]))?,
+                #[cfg(test)]
                 animated: is_animated,
             })
         })
@@ -358,6 +363,7 @@ fn twitch_items(set: &Value) -> Result<Vec<Emote>> {
             Some(Emote {
                 code,
                 url,
+                #[cfg(test)]
                 animated,
             })
         })
@@ -415,6 +421,7 @@ fn seven_v3_emotes(set: &Value) -> Vec<Emote> {
         emotes.push(Emote {
             code: code.to_owned(),
             url: format!("{}/{name}", base.trim_end_matches('/')),
+            #[cfg(test)]
             animated: data["animated"].as_bool().unwrap_or(false)
                 || file["frame_count"].as_u64().unwrap_or(1) > 1,
         });
