@@ -234,6 +234,7 @@ mod tests {
                 end_of_chat: false,
             }),
         );
+        replay.track(83_250);
         replay.track(86_000);
         let (pending, _) = replay.request().unwrap();
         replay.start_at(86_000);
