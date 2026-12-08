@@ -770,10 +770,13 @@ impl Desk {
         Ok(())
     }
     fn toggle_pause(&mut self) -> Result<()> {
+        let paused = !self.state.paused;
         self.player
             .as_ref()
             .context(crate::i18n::text("Плеер не открыт"))?
-            .set_paused(!self.state.paused)
+            .set_paused(paused)?;
+        self.state.paused = paused;
+        Ok(())
     }
     fn validate(&mut self) {
         self.state.checked = Instant::now();

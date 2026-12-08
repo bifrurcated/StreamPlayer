@@ -135,6 +135,7 @@ struct NativeState {
     notify_refresh: bool,
     next_refresh: Instant,
     start: f64,
+    playback_started: bool,
     user_paused: bool,
     minimize_pause: bool,
     state: PlaybackState,
@@ -205,6 +206,7 @@ impl NativeState {
             Arc::new(move || flag.store(true, Ordering::Release)),
             delivery,
         )?;
+        self.playback_started = false;
         self.state.playing = false;
         Ok(())
     }
@@ -218,6 +220,7 @@ impl NativeState {
             self.live.take();
             self.state.quality = group;
             self.replay_start = None;
+            self.playback_started = false;
             self.state.playing = false;
             self.sync_pause()
         }
@@ -246,11 +249,11 @@ impl NativeState {
             player.set_paused(paused)?;
         }
         self.state.paused = paused;
+        self.state.playing = self.playback_started && !paused;
         if paused {
             if let Some(live) = &self.live {
                 live.cancel_upgrade();
             }
-            self.state.playing = false;
         }
         self.changed = true;
         Ok(())
@@ -454,6 +457,7 @@ impl NativeState {
     fn proxy_failed(&mut self, quality: ProxyQuality, message: String, out: &mut Vec<PlayerEvent>) {
         if self.state.quality == quality.group() {
             self.live.take();
+            self.playback_started = false;
             self.state.playing = false;
         }
         self.proxies[quality as usize] = ProxyState::Failed(message.clone());
@@ -531,11 +535,13 @@ impl NativeState {
         }
         for ev in self.ready_player()?.take_events() {
             match ev {
-                MpvEvent::Playing if !self.state.paused => {
-                    self.state.playing = true;
-                    out.push(PlayerEvent::Playing);
+                MpvEvent::Playing => {
+                    self.playback_started = true;
+                    if !self.state.paused {
+                        self.state.playing = true;
+                        out.push(PlayerEvent::Playing);
+                    }
                 }
-                MpvEvent::Playing => (),
                 MpvEvent::Ended | MpvEvent::Error(_) if self.replay_start.is_some() => {
                     self.resume_live()?;
                     out.push(PlayerEvent::Notice(
@@ -544,6 +550,7 @@ impl NativeState {
                     ));
                 }
                 MpvEvent::Ended => {
+                    self.playback_started = false;
                     self.state.playing = false;
                     out.push(PlayerEvent::Ended);
                 }
@@ -551,6 +558,7 @@ impl NativeState {
                     if let Some(quality) = ProxyQuality::from_group(&self.state.quality) {
                         self.proxy_failed(quality, e, out);
                     } else {
+                        self.playback_started = false;
                         self.state.playing = false;
                         out.push(PlayerEvent::Error(e));
                     }
@@ -600,6 +608,7 @@ impl HlsPlayer {
                 notify_refresh: false,
                 next_refresh: Instant::now(),
                 start: 0.,
+                playback_started: false,
                 user_paused: false,
                 minimize_pause: false,
                 changed: false,
@@ -638,6 +647,7 @@ impl HlsPlayer {
         s.variants.clear();
         s.state.qualities.clear();
         s.state.quality.clear();
+        s.playback_started = false;
         s.state.playing = false;
         s.user_paused = false;
         s.sync_pause()?;
@@ -1025,6 +1035,7 @@ impl Playback for HlsPlayer {
             }
         }
         if let Err(e) = s.poll(&self.ctx, &mut out) {
+            s.playback_started = false;
             s.state.playing = false;
             out.push(PlayerEvent::Error(format!("{e:#}")));
         }
@@ -1246,6 +1257,25 @@ mod tests {
             .any(|event| matches!(event, PlayerEvent::Error(e) if e == "startup fixture")));
         assert!(!player.initializing());
         assert!(player.take_events().is_empty());
+    }
+
+    #[cfg(not(feature = "official-only"))]
+    #[test]
+    fn initialized_playback_resumes_after_repeated_pause_without_another_restart_event() {
+        let player = HlsPlayer::new(1, egui::Context::default(), &HlsSettings::default()).unwrap();
+        assert!(!player.native.borrow().state.playing);
+        player.native.borrow_mut().playback_started = true;
+        for _ in 0..2 {
+            player.set_paused(true).unwrap();
+            assert!(!player.native.borrow().state.playing);
+            player.set_paused(false).unwrap();
+            assert!(player.native.borrow().state.playing);
+        }
+        player.set_minimized(true, true).unwrap();
+        player.set_paused(true).unwrap();
+        player.set_minimized(false, true).unwrap();
+        assert!(player.native.borrow().state.paused);
+        assert!(!player.native.borrow().state.playing);
     }
 
     #[test]

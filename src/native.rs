@@ -27,8 +27,8 @@ use windows_sys::Win32::{
 };
 
 /// A separate child owns the native video surface. All positions are client pixels.
-type SurfaceRegion = ([i32; 4], [Option<[i32; 5]>; 2]);
-type SurfaceClip = (Option<egui::Rect>, [Option<egui::Rect>; 2]);
+type SurfaceRegion = ([i32; 4], [Option<[i32; 5]>; 3]);
+type SurfaceClip = (Option<egui::Rect>, [Option<egui::Rect>; 3]);
 
 pub struct VideoWindow {
     hwnd: HWND,
@@ -254,7 +254,12 @@ impl VideoWindow {
         scale: f32,
     ) {
         let bounds = self.bounds.filter(|_| self.visible && !self.is_detached());
-        self.apply_surface_region(bounds, (viewport, popups), scale, true);
+        self.apply_surface_region(
+            bounds,
+            (viewport, [popups[0], popups[1], None]),
+            scale,
+            true,
+        );
     }
 
     fn apply_surface_region(
@@ -458,7 +463,7 @@ fn native_overlays_do_not_move_or_resize_the_video_surface() {
         let viewport = Rect::from_min_size(pos2(80., 52.), vec2(420., 370.));
         for y in [31., -7., -28., -260., -28.] {
             let video = Rect::from_min_size(pos2(80., y), vec2(420., 300.));
-            assert!(!window.place_clipped(Some(video), 1.25, (Some(viewport), [None, None])));
+            assert!(!window.place_clipped(Some(video), 1.25, (Some(viewport), [None, None, None])));
             let scrolled = physical_rect();
             assert_eq!(scrolled[3] - scrolled[1], initial_rect[3] - initial_rect[1]);
             assert_eq!(

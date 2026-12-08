@@ -8,7 +8,7 @@ mod navigation;
 mod player_settings;
 mod stream_grid;
 mod watch_details;
-use super::icons::{icon_button, Icon};
+use super::icons::{icon_button, icon_control, Icon};
 use super::*;
 use egui::{Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2};
 pub(super) use language::LanguagePicker;
@@ -30,15 +30,47 @@ fn local_clips_folder() -> std::path::PathBuf {
 }
 
 fn compact_controls(native: bool, inner_width: f32) -> bool {
-    inner_width < if native { 660. } else { 460. }
+    inner_width < if native { 732. } else { 460. }
 }
 
-fn control_bar_height(native: bool, width: f32) -> f32 {
+fn separate_seek_row(native: bool, inner_width: f32) -> bool {
+    native && inner_width < 440.
+}
+
+fn control_bar_height(native: bool, width: f32, seeking: bool) -> f32 {
     let mut height: f32 = if native { 62. } else { 36. };
     if compact_controls(native, width - 24.) {
         height += 36.;
     }
+    if seeking && separate_seek_row(native, width - 24.) {
+        height += 36.;
+    }
     height
+}
+
+fn control_tooltip() -> egui::Id {
+    egui::Id::new("watch-control-tooltip")
+}
+
+fn watch_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+) -> egui::Response {
+    watch_tooltip(icon_control(ui, icon, label, enabled, selected), label)
+}
+
+fn watch_tooltip(response: egui::Response, label: &str) -> egui::Response {
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width.min(300.));
+        let content = ui.add(egui::Label::new(label).wrap()).rect;
+        let padding = ui.spacing().menu_margin;
+        let bounds = (content + padding).expand(2.);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(control_tooltip(), bounds));
+    })
 }
 
 fn web_control_width(width: f32, chat_width: f32, measured_share: Option<f32>) -> f32 {
@@ -57,11 +89,12 @@ fn web_control_width(width: f32, chat_width: f32, measured_share: Option<f32>) -
 fn narrow_watch_reserves_height_for_navigation_and_playback_rows() {
     for width in [336., 400., 450.] {
         assert!(compact_controls(true, width - 24.) && compact_controls(false, width - 24.));
-        assert!(control_bar_height(true, width) >= 20. + 2. * 32. + 6.);
-        assert!(control_bar_height(false, width) >= 2. * 32. + 6.);
+        assert_eq!(control_bar_height(true, width, true), 134.);
+        assert_eq!(control_bar_height(true, width, false), 98.);
+        assert!(control_bar_height(false, width, true) >= 2. * 32. + 6.);
     }
-    assert_eq!(control_bar_height(true, 850.), 62.);
-    assert_eq!(control_bar_height(false, 850.), 36.);
+    assert_eq!(control_bar_height(true, 850., true), 62.);
+    assert_eq!(control_bar_height(false, 850., true), 36.);
 }
 
 #[cfg(test)]
@@ -71,7 +104,7 @@ fn web_controls_follow_the_video_edge_and_use_the_whole_stacked_layout() {
     assert_eq!(web_control_width(820., 640., None), 400.);
     assert_eq!(web_control_width(699., 640., None), 699.);
     assert_eq!(web_control_width(1000., 300., Some(0.55)), 550.);
-    assert_eq!(control_bar_height(false, 400.), 72.);
+    assert_eq!(control_bar_height(false, 400., true), 72.);
 }
 
 pub(super) fn style(ctx: &egui::Context) {
@@ -1189,25 +1222,32 @@ impl Desk {
             self.switch_engine(engine);
         }
     }
-    fn controls(&mut self, ui: &mut egui::Ui) {
+    fn controls(&mut self, ui: &mut egui::Ui, seek: Option<bool>) {
         let native = self.prefs.engine == Engine::Hls;
         if native {
             self.timeline(ui);
         }
         let split = compact_controls(native, ui.available_width());
+        let separate_seek = separate_seek_row(native, ui.available_width());
         ui.horizontal(|ui| {
             self.playback_buttons(ui, native);
             if !split {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.view_buttons(ui, native)
+                    self.view_buttons(ui, native, seek)
                 });
             }
         });
         if split {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.view_buttons(ui, native)
+                    self.view_buttons(ui, native, seek.filter(|_| !separate_seek))
                 })
+            });
+        }
+        if let Some(forward) = seek.filter(|_| separate_seek) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                self.seek_buttons(ui, forward);
             });
         }
         if self.state.media_open && !self.browse.popup && self.player_settings.is_none() {
@@ -1225,7 +1265,7 @@ impl Desk {
         let paused = self.state.paused || stopped;
         self.engine_switch(ui);
         if (native || stopped)
-            && icon_button(
+            && watch_icon_button(
                 ui,
                 if paused { Icon::Play } else { Icon::Pause },
                 if stopped {
@@ -1248,7 +1288,7 @@ impl Desk {
             };
             self.report(r);
         }
-        if icon_button(
+        if watch_icon_button(
             ui,
             Icon::Stop,
             crate::i18n::text("Остановить видео и освободить память плеера"),
@@ -1261,7 +1301,7 @@ impl Desk {
             self.status = "Остановлено".into();
         }
         if native {
-            if icon_button(
+            if watch_icon_button(
                 ui,
                 if self.muted {
                     Icon::Muted
@@ -1281,9 +1321,11 @@ impl Desk {
                 }
             }
             let mut volume = self.prefs.volume;
-            if volume_control(ui, &mut volume, crate::player::HLS_MAX_VOLUME, 66.)
-                .on_hover_text(crate::i18n::text("Громкость HLS до 300%"))
-                .changed()
+            if watch_tooltip(
+                volume_control(ui, &mut volume, crate::player::HLS_MAX_VOLUME, 66.),
+                crate::i18n::text("Громкость HLS до 300%"),
+            )
+            .changed()
             {
                 self.remember_volume(volume);
                 if let Some(p) = &self.player {
@@ -1320,9 +1362,9 @@ impl Desk {
             }
         }
     }
-    fn view_buttons(&mut self, ui: &mut egui::Ui, native: bool) {
+    fn view_buttons(&mut self, ui: &mut egui::Ui, native: bool, seek: Option<bool>) {
         ui.spacing_mut().item_spacing.x = 4.;
-        if icon_button(
+        if watch_icon_button(
             ui,
             if self.fullscreen {
                 Icon::ExitFullscreen
@@ -1341,7 +1383,7 @@ impl Desk {
         }
         if !self.fullscreen {
             let theater = self.prefs.theater;
-            if icon_button(
+            if watch_icon_button(
                 ui,
                 Icon::Theater,
                 if theater {
@@ -1360,7 +1402,7 @@ impl Desk {
                 self.report(result);
             }
             if !self.channel_login.is_empty()
-                && icon_button(
+                && watch_icon_button(
                     ui,
                     Icon::Chat,
                     if self.chat_open {
@@ -1377,7 +1419,7 @@ impl Desk {
             }
         }
         if native {
-            let button = icon_button(
+            let button = watch_icon_button(
                 ui,
                 Icon::Settings,
                 crate::i18n::text("Настройки плеера"),
@@ -1394,8 +1436,11 @@ impl Desk {
             }
             self.quick_player_actions(ui);
         }
-        let dvr = self.player.as_ref().and_then(|p| p.dvr());
-        let rewound = dvr.as_ref().is_some_and(|dvr| dvr.position.is_some());
+        let rewound = self
+            .player
+            .as_ref()
+            .and_then(|p| p.dvr())
+            .is_some_and(|dvr| dvr.position.is_some());
         let reopen = rewound
             || matches!(self.state.source, Source::Video(_))
                 && self
@@ -1403,7 +1448,7 @@ impl Desk {
                     .channel
                     .as_ref()
                     .is_some_and(|c| c.stream_id.is_some());
-        if icon_button(ui, Icon::Live, crate::i18n::text("К эфиру"), reopen, false).clicked()
+        if watch_icon_button(ui, Icon::Live, crate::i18n::text("К эфиру"), reopen, false).clicked()
         {
             if rewound {
                 if let Some(player) = &self.player {
@@ -1414,37 +1459,46 @@ impl Desk {
                 self.go_live(false);
             }
         }
+        if let Some(forward) = seek {
+            self.seek_buttons(ui, forward);
+        }
+    }
+
+    fn seek_availability(&self, native: bool) -> Option<bool> {
+        if !self.state.media_open {
+            return None;
+        }
         let recording = self.state.vod.as_ref().is_some_and(|v| v.duration_secs > 0);
-        let dvr = native
-            .then(|| self.player.as_ref().and_then(|p| p.dvr()))
-            .flatten();
-        let forward =
-            recording || rewound || dvr.as_ref().is_some_and(|dvr| dvr.position.is_some());
-        if self.state.media_open && (recording || dvr.is_some() || self.state.archive_available) {
-            // In a right-to-left row the first widget is nearest to the settings.
-            for (seconds, hint) in [
-                (5_i64, crate::i18n::text("Вперёд на 5 секунд (→)")),
-                (-5, crate::i18n::text("Назад на 5 секунд (←)")),
-                (-30, crate::i18n::text("Назад на 30 секунд")),
-            ] {
-                if seconds > 0 && !forward {
-                    continue;
-                }
-                let button = icon_button(
-                    ui,
-                    Icon::Rewind {
-                        seconds: seconds.unsigned_abs() as u8,
-                        forward: seconds > 0,
-                    },
-                    hint,
-                    true,
-                    false,
-                );
-                if button.clicked() {
-                    button.surrender_focus();
-                    let result = self.seek_relative(seconds);
-                    self.report(result);
-                }
+        let dvr = native.then(|| self.player.as_ref()?.dvr()).flatten();
+        let rewound = dvr.as_ref().is_some_and(|dvr| dvr.position.is_some());
+        (recording || dvr.is_some() || self.state.archive_available).then_some(recording || rewound)
+    }
+
+    fn seek_buttons(&mut self, ui: &mut egui::Ui, forward: bool) {
+        // In a right-to-left row the first widget is nearest to the settings.
+        for (seconds, hint) in [
+            (30_i64, crate::i18n::text("Вперёд на 30 секунд")),
+            (5, crate::i18n::text("Вперёд на 5 секунд (→)")),
+            (-5, crate::i18n::text("Назад на 5 секунд (←)")),
+            (-30, crate::i18n::text("Назад на 30 секунд")),
+        ] {
+            if seconds > 0 && !forward {
+                continue;
+            }
+            let button = watch_icon_button(
+                ui,
+                Icon::Rewind {
+                    seconds: seconds.unsigned_abs() as u8,
+                    forward: seconds > 0,
+                },
+                hint,
+                true,
+                false,
+            );
+            if button.clicked() {
+                button.surrender_focus();
+                let result = self.seek_relative(seconds);
+                self.report(result);
             }
         }
     }
@@ -1454,7 +1508,7 @@ impl Desk {
         let audio = player.as_ref().is_some_and(|p| p.audio_only());
         let live = matches!(self.state.source, Source::Live);
         let detached = self.window.is_detached();
-        if icon_button(
+        if watch_icon_button(
             ui,
             Icon::PictureInPicture,
             crate::i18n::text("Картинка в картинке"),
@@ -1476,7 +1530,7 @@ impl Desk {
         if crate::OFFICIAL_ONLY {
             return;
         }
-        if icon_button(
+        if watch_icon_button(
             ui,
             Icon::Multistream,
             crate::i18n::text("Мультистрим"),
@@ -1489,7 +1543,7 @@ impl Desk {
             self.report(result);
         }
         let clip = player.filter(|p| live && !audio && !self.saving_clip && p.dvr().is_some());
-        if icon_button(
+        if watch_icon_button(
             ui,
             Icon::Clip,
             crate::i18n::text("Сохранить клип · около 30 секунд"),
@@ -1845,7 +1899,8 @@ impl Desk {
         } else {
             bounds.width()
         };
-        let bar = control_bar_height(native, controls_width);
+        let seek = self.seek_availability(native);
+        let bar = control_bar_height(native, controls_width, seek.is_some());
         let video_bottom = (bounds.bottom() - message - bar).max(bounds.top() + 1.);
         let video = Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), video_bottom));
         ui.allocate_rect(bounds, Sense::hover());
@@ -1912,7 +1967,9 @@ impl Desk {
                 .layout(Layout::top_down(Align::Min)),
         );
         control_ui.spacing_mut().item_spacing.y = 2.;
-        self.controls(&mut control_ui);
+        ui.ctx()
+            .data_mut(|data| data.remove::<Rect>(control_tooltip()));
+        self.controls(&mut control_ui, seek);
 
         if show_status || chat_sign_in {
             let rect =
@@ -2345,6 +2402,9 @@ impl eframe::App for Desk {
                 } else {
                     settings.or(clip_dialog)
                 },
+                (self.page == Page::Watch && !login_open)
+                    .then(|| ctx.data(|data| data.get_temp::<Rect>(control_tooltip())))
+                    .flatten(),
             ],
         );
         if self.window.place_clipped(video, scale, clip) {

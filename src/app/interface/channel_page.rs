@@ -949,41 +949,51 @@ impl Desk {
         let offset = today.offset();
         let week = self.channel_media.week.unwrap_or(current);
         let mut next = self.channel_media.week;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(crate::i18n::text("Сегодня")).clicked() {
-                next = Some(current);
-            }
-            if ui
-                .button("‹")
-                .on_hover_text(crate::i18n::text("Предыдущая неделя"))
-                .clicked()
-            {
-                next = Some(week - Duration::days(7));
-            }
-            if ui
-                .button("›")
-                .on_hover_text(crate::i18n::text("Следующая неделя"))
-                .clicked()
-            {
-                next = Some(week + Duration::days(7));
-            }
-            ui.label(
-                RichText::new(format!(
-                    "{} – {}",
-                    date_text(week),
-                    date_text(week + Duration::days(6))
-                ))
-                .strong(),
-            );
-            secondary(
-                ui,
-                format!(
-                    "UTC{:+03}:{:02}",
-                    offset.whole_hours(),
-                    offset.minutes_past_hour().unsigned_abs()
-                ),
-            );
+        let last_day = week + Duration::days(6);
+        let minutes = offset.whole_minutes().unsigned_abs();
+        let sign = if offset.is_negative() { '−' } else { '+' };
+        inset(PANEL, 14).corner_radius(12).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+                Icon::Calendar.paint(ui.painter(), icon, ACCENT);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{} – {}", date_text(week), date_text(last_day)))
+                                .size(19.)
+                                .strong(),
+                        )
+                        .wrap(),
+                    );
+                    secondary(
+                        ui,
+                        format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60),
+                    );
+                });
+            });
+            ui.add_space(4.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(crate::i18n::text("Сегодня")).clicked() {
+                    next = Some(current);
+                }
+                if ui
+                    .button("‹")
+                    .on_hover_text(crate::i18n::text("Предыдущая неделя"))
+                    .clicked()
+                {
+                    next = Some(week - Duration::days(7));
+                }
+                if ui
+                    .button("›")
+                    .on_hover_text(crate::i18n::text("Следующая неделя"))
+                    .clicked()
+                {
+                    next = Some(week + Duration::days(7));
+                }
+            });
         });
+        ui.add_space(8.);
         if next != self.channel_media.week || self.channel_media.week.is_none() {
             self.load_channel_week(&channel.id, next.unwrap_or(week), offset);
         }
@@ -994,7 +1004,7 @@ impl Desk {
         match self.channel_media.schedule.as_ref() {
             Some(Ok(data)) => self.show_week(ui, channel, week, today.date(), offset, data.clone()),
             Some(Err(error)) => {
-                ui.label(error);
+                ui.add(egui::Label::new(error).wrap());
                 if ui.button(crate::i18n::text("Повторить")).clicked() {
                     self.load_channel_week(&channel.id, week, offset);
                 }
@@ -1049,69 +1059,99 @@ impl Desk {
         .enumerate()
         {
             let date = week + Duration::days(index as i64);
-            inset(if date == today { RAIL } else { PANEL }, 9)
-                .corner_radius(8)
+            let is_today = date == today;
+            let mut events = rows.iter().filter(|(at, _)| at.date() == date).peekable();
+            inset(if is_today { RAIL } else { PANEL }, 12)
+                .corner_radius(10)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_today {
+                        ACCENT.gamma_multiply(0.65)
+                    } else {
+                        RIM
+                    },
+                ))
                 .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui(egui::vec2(88., 32.), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{name}  {:02}.{:02}",
-                                    date.day(),
-                                    u8::from(date.month())
-                                ))
-                                .strong(),
-                            );
-                        });
-                        ui.vertical(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{name}  {:02}.{:02}",
+                                date.day(),
+                                u8::from(date.month())
+                            ))
+                            .size(16.)
+                            .strong(),
+                        );
+                        if is_today {
+                            ui.label(RichText::new(crate::i18n::text("Сегодня")).color(ACCENT));
+                        }
+                    });
+                    if events.peek().is_none() {
+                        secondary(ui, crate::i18n::text("Нет событий"));
+                    }
+                    for (at, item) in events {
+                        ui.add_space(4.);
+                        inset(WELL, 9).corner_radius(7).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            let mut count = 0;
-                            for (at, item) in rows.iter().filter(|(at, _)| at.date() == date) {
-                                count += 1;
-                                ui.horizontal_wrapped(|ui| {
-                                    secondary(ui, format!("{:02}:{:02}", at.hour(), at.minute()));
+                            ui.horizontal_top(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{:02}:{:02}", at.hour(), at.minute()))
+                                        .monospace()
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.vertical(|ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                     match *item {
                                         WeekItem::Archive(video) => {
-                                            if ui.link(&video.title).clicked() {
+                                            if ui
+                                                .link(RichText::new(&video.title).size(15.))
+                                                .clicked()
+                                            {
                                                 self.open_video(video.clone());
                                             }
                                             secondary(
                                                 ui,
                                                 crate::i18n::format(
                                                     "Запись · {0}",
-                                                    &[(clock(video.duration_secs as f64))
-                                                        .to_string()],
+                                                    &[clock(video.duration_secs as f64)],
                                                 ),
                                             );
                                         }
                                         WeekItem::Live => {
-                                            if primary(ui, crate::i18n::text("В эфире")).clicked()
+                                            if !channel.title.is_empty() {
+                                                ui.label(RichText::new(&channel.title).size(15.));
+                                            }
+                                            if ui
+                                                .link(
+                                                    RichText::new(crate::i18n::text("В эфире"))
+                                                        .color(Color32::from_rgb(255, 120, 133)),
+                                                )
+                                                .clicked()
                                             {
                                                 self.watch_channel_live(channel);
                                             }
-                                            ui.label(&channel.title);
                                         }
                                         WeekItem::Scheduled(title, category, canceled) => {
-                                            ui.label(title);
-                                            if let Some(category) = category {
-                                                secondary(ui, category);
-                                            }
+                                            ui.label(RichText::new(title).size(15.));
                                             if canceled {
                                                 ui.colored_label(
-                                                    LIVE_RED,
+                                                    Color32::from_rgb(255, 120, 133),
                                                     crate::i18n::text("Отменён"),
                                                 );
+                                            }
+                                            if let Some(category) = category {
+                                                secondary(ui, category);
                                             }
                                         }
                                     }
                                 });
-                            }
-                            if count == 0 {
-                                secondary(ui, "—");
-                            }
+                            });
                         });
-                    });
+                    }
                 });
+            ui.add_space(3.);
         }
     }
 }

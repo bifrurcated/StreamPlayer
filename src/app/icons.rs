@@ -507,6 +507,16 @@ pub(super) fn icon_button(
     enabled: bool,
     selected: bool,
 ) -> Response {
+    icon_control(ui, icon, label, enabled, selected).on_hover_text(label)
+}
+
+pub(super) fn icon_control(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+) -> Response {
     let (rect, r) = ui.allocate_exact_size(
         Vec2::splat(32.),
         if enabled {
@@ -532,5 +542,5 @@ pub(super) fn icon_button(
         Rect::from_center_size(rect.center(), Vec2::splat(19.)),
         color,
     );
-    r.on_hover_text(label)
+    r
 }

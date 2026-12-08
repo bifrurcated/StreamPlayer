@@ -262,6 +262,7 @@ fn description_text(text: &str, size: f32) -> egui::text::LayoutJob {
 
 fn description_link(ui: &mut egui::Ui, label: &str, url: &Url, size: f32) {
     ui.scope(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.visuals_mut().hyperlink_color = DESCRIPTION_LINK;
         ui.hyperlink_to(
             RichText::new(readable_label(ui, label))
@@ -410,6 +411,7 @@ fn link_list(ui: &mut egui::Ui, links: &[ProfileLink]) {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
             social_icon(link).paint(ui.painter(), icon, FAINT);
             let label = RichText::new(readable_label(ui, &link.label)).color(TEXT);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.hyperlink_to(label, link.url.as_str());
         });
     }
@@ -425,7 +427,7 @@ fn channel_summary(ui: &mut egui::Ui, followers: Option<u64>, bio: &[Part], link
         if width >= 620. && !links.is_empty() {
             ui.horizontal_top(|ui| {
                 let gap = 20.;
-                let link_width = 188.;
+                let link_width = (width * 0.27).clamp(188., 300.);
                 let bio_width = width - gap - link_width;
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(
@@ -536,6 +538,13 @@ fn extensions(ui: &mut egui::Ui, login: &str, panels: &crate::services::ChannelP
 impl Desk {
     pub(super) fn channel_about(&mut self, ui: &mut egui::Ui, channel: Option<&Channel>) {
         add_system_fallback(ui.ctx(), "seguisym.ttf");
+        // A vertical scroll area can retain the wider content width of an earlier frame.
+        let width = ui
+            .available_rect_before_wrap()
+            .intersect(ui.clip_rect())
+            .width();
+        ui.set_width(width.max(0.));
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let name = channel.map_or(self.channel_login.as_str(), |channel| {
             channel_display_name(ui.ctx(), &channel.name, &channel.login)
         });
@@ -600,7 +609,8 @@ impl Desk {
         let width = ui.available_width();
         if !goals.is_empty() && width >= 790. {
             ui.horizontal_top(|ui| {
-                let bio_width = width * 0.68;
+                let gap = ui.spacing().item_spacing.x;
+                let bio_width = (width - gap) * 0.68;
                 ui.allocate_ui_with_layout(
                     egui::vec2(bio_width, 0.),
                     Layout::top_down(Align::Min),
@@ -609,7 +619,15 @@ impl Desk {
                         summary(ui);
                     },
                 );
-                ui.vertical(goal_cards);
+                let goal_width = width - bio_width - gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(goal_width, 0.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(goal_width);
+                        goal_cards(ui);
+                    },
+                );
             });
         } else {
             summary(ui);
@@ -756,6 +774,53 @@ fn decorated_labels_remain_clickable_and_hearts_keep_their_color() {
     let job = description_text("💜💜💜", 15.);
     assert_eq!(job.sections.len(), 1);
     assert_ne!(job.sections[0].format.color, TEXT);
+}
+
+#[cfg(test)]
+#[test]
+fn long_channel_links_and_many_panels_stay_inside_the_viewport() {
+    let url = web_url("https://example.org").unwrap();
+    let social = ProfileLink {
+        service: String::new(),
+        label: "Long social link without room on one line ".repeat(10),
+        url: url.clone(),
+    };
+    let mut panels = Vec::new();
+    for _ in 0..8 {
+        panels.push(vec![
+            Part::Text("Description starts here and wraps on multiple lines. ".repeat(12)),
+            Part::Link("long-panel-link".repeat(50), url.clone()),
+        ]);
+    }
+    for width in [320., 790., 1240.] {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 950.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let right = ui.max_rect().right();
+                        channel_summary(ui, Some(42), &panels[0], std::slice::from_ref(&social));
+                        panel_grid(ui, panels.len(), |column, index| {
+                            render_parts(column, &panels[index], 13.);
+                            assert!(column.min_rect().right() <= column.max_rect().right() + 1.);
+                        });
+                        assert!(
+                            ui.min_rect().right() <= right + 1.,
+                            "{} > {right}",
+                            ui.min_rect().right()
+                        );
+                    });
+                });
+            },
+        );
+    }
 }
 
 #[cfg(test)]
