@@ -413,7 +413,7 @@ impl NativeState {
         let live = self.live.as_ref().unwrap();
         let now = Instant::now();
         if !self.automatic_quality {
-            if live.delivery() == LiveDelivery::Parallel
+            if live.delivery().fixed_parallel()
                 && now >= self.upgrade_after
                 && live.take_slow_bandwidth().is_some()
             {
@@ -1074,6 +1074,8 @@ fn live_delivery(variant: &Variant, low_latency: bool, automatic: bool) -> LiveD
         LiveDelivery::Adaptive { low_latency }
     } else if !variant.audio_only && variant.height >= 1080 {
         LiveDelivery::Parallel
+    } else if !variant.audio_only && variant.height >= 720 {
+        LiveDelivery::BufferedVideo { low_latency }
     } else if low_latency {
         LiveDelivery::LowLatency
     } else {
@@ -1429,8 +1431,23 @@ mod tests {
         audio.audio_only = true;
         assert!(idle.choice(ProxyQuality::FullHd, &[audio]).is_none());
         assert!(live_delivery(&hd, true, false) == LiveDelivery::Parallel);
-        assert!(live_delivery(&low, true, false) == LiveDelivery::LowLatency);
-        assert!(live_delivery(&low, false, false) == LiveDelivery::Stable);
+    }
+
+    #[test]
+    fn fixed_720_uses_a_buffer_and_keeps_the_selected_latency_mode() {
+        let hd = rendition(720, "H.264");
+        let sd = rendition(480, "H.264");
+        for low_latency in [true, false] {
+            assert!(
+                live_delivery(&hd, low_latency, false)
+                    == LiveDelivery::BufferedVideo { low_latency }
+            );
+            assert!(
+                live_delivery(&hd, low_latency, true) == LiveDelivery::Adaptive { low_latency }
+            );
+        }
+        assert!(live_delivery(&sd, true, false) == LiveDelivery::LowLatency);
+        assert!(live_delivery(&sd, false, false) == LiveDelivery::Stable);
     }
 
     #[cfg(not(feature = "official-only"))]
@@ -1560,7 +1577,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires packaged libmpv, desktop and a live channel with direct 1080p"]
+    #[ignore = "requires packaged libmpv, desktop and a live channel with the requested direct video quality"]
     fn measure_direct_1080_playback() {
         watch_high_quality(ProxyQuality::FullHd, false, false);
     }
@@ -1586,6 +1603,14 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         let login = std::env::var("TWITCH_TEST_CHANNEL").unwrap_or_else(|_| "eslcs".into());
+        let requested_height = if through_proxy {
+            quality.height()
+        } else {
+            std::env::var("TWITCH_TEST_HEIGHT")
+                .ok()
+                .and_then(|height| height.parse().ok())
+                .unwrap_or(quality.height())
+        };
         let player = HlsPlayer::with_archive(
             hwnd as isize,
             egui::Context::default(),
@@ -1611,8 +1636,7 @@ mod tests {
         loop {
             assert!(
                 Instant::now() < deadline,
-                "Timed out waiting for playable {}",
-                quality.resolution()
+                "Timed out waiting for playable {requested_height}p",
             );
             unsafe {
                 let mut msg = std::mem::zeroed();
@@ -1662,7 +1686,7 @@ mod tests {
                     let v = s
                         .variants
                         .iter()
-                        .find(|v| !v.audio_only && v.height == quality.height())
+                        .find(|v| !v.audio_only && v.height == requested_height)
                         .expect("missing direct rendition");
                     expected = v.key().to_owned();
                     eprintln!(
@@ -1692,7 +1716,7 @@ mod tests {
                         .unwrap()
                         .decoded_height_and_drops()
                         .expect("decoded video");
-                    assert_eq!(height, quality.height());
+                    assert_eq!(height, requested_height);
                     let (start, first, initial_drops) = *sample.get_or_insert((now, pos, dropped));
                     if pos > last_position {
                         if last_position > 0. {
@@ -1704,7 +1728,7 @@ mod tests {
                     if now - start >= Duration::from_secs(sample_seconds) {
                         longest_stall = longest_stall.max(now - last_advance);
                         eprintln!("{login} {height}p: {:.1}s presentation in {:.1}s, longest interval without advance {:.2}s, {} dropped frames", pos-first, (now-start).as_secs_f64(), longest_stall.as_secs_f64(), dropped.saturating_sub(initial_drops));
-                        assert!(pos > first + 1., "Full HD never advanced after buffering");
+                        assert!(pos > first + 1., "Video never advanced after buffering");
                         if require_realtime {
                             assert!(
                                 pos - first >= sample_seconds as f64 - 2.

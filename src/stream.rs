@@ -1,5 +1,6 @@
 mod adaptive;
 mod archive;
+mod cdn_route;
 mod parallel_media;
 pub(crate) mod quality_relay;
 pub use archive::Clip as LocalClip;
@@ -78,6 +79,7 @@ impl ProxyQuality {
 pub(crate) enum LiveDelivery {
     LowLatency,
     Adaptive { low_latency: bool },
+    BufferedVideo { low_latency: bool },
     Stable,
     Parallel,
     ProxyVideo,
@@ -87,8 +89,12 @@ impl LiveDelivery {
     fn parallel(self) -> bool {
         matches!(
             self,
-            Self::Parallel | Self::ProxyVideo | Self::Adaptive { .. }
+            Self::Parallel | Self::ProxyVideo | Self::Adaptive { .. } | Self::BufferedVideo { .. }
         )
+    }
+
+    pub(crate) fn fixed_parallel(self) -> bool {
+        matches!(self, Self::Parallel | Self::BufferedVideo { .. })
     }
 }
 
@@ -1227,7 +1233,7 @@ fn send_live(target: &mut Option<Subscriber>, data: Vec<u8>, shared: &Shared) {
             Ok(()) => return,
             Err(TrySendError::Full(data))
                 if shared.delivery == LiveDelivery::ProxyVideo
-                    || (shared.delivery == LiveDelivery::Parallel
+                    || (shared.delivery.fixed_parallel()
                         && start.elapsed() < Duration::from_secs(8))
                     || (matches!(shared.delivery, LiveDelivery::Adaptive { .. })
                         && start.elapsed() < Duration::from_secs(2)) =>
@@ -1303,8 +1309,12 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
     }
     let mut url = variant.url.clone();
     let adaptive = matches!(shared.delivery, LiveDelivery::Adaptive { .. });
+    let buffered = match shared.delivery {
+        LiveDelivery::BufferedVideo { low_latency } => Some(low_latency),
+        _ => None,
+    };
     let parallel = shared.delivery.parallel();
-    let can_switch = adaptive || shared.delivery == LiveDelivery::Parallel;
+    let can_switch = adaptive || shared.delivery.fixed_parallel();
     let fixed_hd = matches!(
         shared.delivery,
         LiveDelivery::Parallel | LiveDelivery::ProxyVideo
@@ -1317,13 +1327,14 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
         1
     };
     let mut failures = 0u32;
+    let mut cdn_route = cdn_route::CdnRoute::default();
     let mut relay_refresh_after = Instant::now();
     let mut progress = Instant::now();
     while !cancelled(&shared.stop) {
         let poll_started = Instant::now();
         let update = (|| -> Result<(bool, u64)> {
             let mut list = media_playlist(&client, &url)?;
-            if shared.delivery != LiveDelivery::LowLatency && !list.ended {
+            if shared.delivery != LiveDelivery::LowLatency && buffered.is_none() && !list.ended {
                 list.segments.retain(|s| !s.prefetch);
                 if let LiveDelivery::Adaptive { low_latency } = shared.delivery {
                     // Keep a small lead for preparing the next rendition at the same program time.
@@ -1340,11 +1351,25 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
                 }
                 bail!("{}", crate::i18n::text("Ожидание сегментов эфира"))
             }
+            let using_hint =
+                if buffered.is_some() && !list.ended && list.segments.last().unwrap().prefetch {
+                    // The first hint is already being produced. The following hint
+                    // can block until Twitch starts encoding the next segment.
+                    let first_hint = list.segments.iter().position(|s| s.prefetch).unwrap();
+                    list.segments.truncate(first_hint + 1);
+                    true
+                } else {
+                    false
+                };
             let mut start = next_segment(&list.segments, pump.last_sequence, pump.last_start);
             let missed_window = pump
                 .last_sequence
                 .is_some_and(|n| list.segments[0].sequence > n.saturating_add(1));
-            if parallel && (pump.last_sequence.is_none() || (missed_window && fixed_hd)) {
+            if !using_hint
+                && parallel
+                && (pump.last_sequence.is_none()
+                    || (missed_window && (fixed_hd || buffered.is_some())))
+            {
                 // Start behind the edge so several completed segments can fill the cache.
                 start = start.saturating_sub(if adaptive {
                     1
@@ -1352,6 +1377,11 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
                     // About 24 seconds of completed media leaves a reserve for a slow CDN.
                     (24_000 / list.segments[start].duration.max(1) as usize)
                         .clamp(1, HD_PREFETCH_SEGMENTS)
+                        - 1
+                } else if let Some(low_latency) = buffered {
+                    let reserve_ms = if low_latency { 6_000 } else { 10_000 };
+                    (reserve_ms / list.segments[start].duration.max(1) as usize)
+                        .clamp(1, PARALLEL_SEGMENTS)
                         - 1
                 } else {
                     2 * PARALLEL_SEGMENTS - 1
@@ -1369,9 +1399,10 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
             }
             let ready = &list.segments[start..];
             let delay = (target / 4).clamp(150, 1000);
-            // Fixed parallel playback can fill its larger cache in batches.
-            // Adaptive playback consumes each completed segment as it appears.
+            // The proxy can fill its larger cache in batches. With a shorter
+            // buffer, consume completed segments as they appear.
             let ready = if !adaptive
+                && buffered.is_none()
                 && parallel
                 && variant.height < 1080
                 && !list.ended
@@ -1420,13 +1451,24 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
                     progress = Instant::now();
                     return Ok((false, 0));
                 }
+                let media_client = if buffered.is_some() && !variant.via_proxy {
+                    cdn_route.client(&client, &segments[0], &list.segments)
+                } else {
+                    &client
+                };
                 let started = Instant::now();
-                pump.batch(&client, segments, &variant, shared, &archive)?;
-                if variant.height >= 1080 {
+                let result = pump.batch(media_client, segments, &variant, shared, &archive);
+                let elapsed = started.elapsed();
+                let media_ms = segments.iter().map(|s| s.duration).sum::<i64>();
+                if buffered.is_some() {
+                    cdn_route.observe(&result, elapsed, media_ms);
+                }
+                result?;
+                if variant.height >= 1080 || buffered.is_some() {
                     crate::diagnostics::log(
                         json!({"event":"hls-video-batch","height":variant.height,"viaProxy":variant.via_proxy,
-                        "segments":segments.len(),"mediaMs":segments.iter().map(|s|s.duration).sum::<i64>(),
-                        "elapsedMs":started.elapsed().as_millis() as u64}),
+                        "segments":segments.len(),"mediaMs":media_ms,
+                        "elapsedMs":elapsed.as_millis() as u64}),
                     );
                 }
                 progress = Instant::now();
@@ -1434,7 +1476,9 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
             let prefetch = !ready.is_empty() && list.segments.last().unwrap().prefetch;
             // Time spent fetching media counts towards the polling interval.
             // After a slow batch the next playlist is often already available.
-            let delay = if parallel && !ready.is_empty() {
+            let delay = if buffered.is_some() && prefetch {
+                0
+            } else if parallel && !ready.is_empty() {
                 delay.saturating_sub(poll_started.elapsed().as_millis() as u64)
             } else if prefetch {
                 25
@@ -1991,8 +2035,12 @@ mod tests {
     }
 
     #[test]
-    fn buffered_hd_keeps_queued_media_when_the_decoder_temporarily_stops_reading() {
-        for mode in [LiveDelivery::Parallel, LiveDelivery::ProxyVideo] {
+    fn buffered_video_keeps_queued_media_when_the_decoder_temporarily_stops_reading() {
+        for mode in [
+            LiveDelivery::Parallel,
+            LiveDelivery::ProxyVideo,
+            LiveDelivery::BufferedVideo { low_latency: true },
+        ] {
             let shared = Shared::new(None, mode);
             let mut feed = shared.subscribe();
             let mut sender = shared.subscriber.lock().unwrap().clone();

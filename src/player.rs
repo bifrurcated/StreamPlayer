@@ -506,6 +506,8 @@ impl Player {
         let options = match delivery {
             LiveDelivery::LowLatency => "profile=low-latency,cache=no,demuxer-readahead-secs=0.1",
             LiveDelivery::Adaptive { .. } => "cache=yes,cache-secs=4,demuxer-readahead-secs=4,cache-pause-initial=no,cache-pause-wait=1",
+            LiveDelivery::BufferedVideo { low_latency: true } => "cache=yes,cache-secs=6,demuxer-readahead-secs=6,cache-pause-initial=yes,cache-pause-wait=2",
+            LiveDelivery::BufferedVideo { low_latency: false } => "cache=yes,cache-secs=10,demuxer-readahead-secs=10,cache-pause-initial=yes,cache-pause-wait=4",
             LiveDelivery::Stable => "cache=yes,cache-secs=3,demuxer-readahead-secs=3,cache-pause-initial=yes,cache-pause-wait=1",
             LiveDelivery::ProxyVideo => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=no,cache-pause-wait=1",
             LiveDelivery::Parallel => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=yes,cache-pause-wait=6",
