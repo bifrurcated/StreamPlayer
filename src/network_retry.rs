@@ -1,5 +1,9 @@
 use anyhow::{Error, Result};
-use std::{io, time::Duration};
+use std::{
+    io::{self, Read},
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 const DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
 
@@ -12,6 +16,48 @@ pub(crate) fn is_timeout(error: &Error) -> bool {
                 .downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
     })
+}
+
+pub(crate) fn public_ipv4_routes(
+    http: &reqwest::blocking::Client,
+    host: &str,
+) -> Result<Vec<SocketAddr>> {
+    let response = http
+        .get("https://dns.google/resolve")
+        .query(&[("name", host), ("type", "A")])
+        .timeout(Duration::from_secs(2))
+        .send()?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    response.take(8193).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 8192, "DNS response too large");
+    let answer: serde_json::Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(answer["Status"].as_u64() == Some(0), "DNS lookup failed");
+    let addresses: Vec<_> = answer["Answer"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|record| record["type"].as_u64() == Some(1))
+        .filter_map(|record| public_address(record["data"].as_str()?))
+        .take(8)
+        .collect();
+    anyhow::ensure!(
+        !addresses.is_empty(),
+        "DNS lookup returned no usable addresses"
+    );
+    Ok(addresses)
+}
+
+fn public_address(value: &str) -> Option<SocketAddr> {
+    let ip: Ipv4Addr = value.parse().ok()?;
+    let [first, second, _, _] = ip.octets();
+    (!ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && (1..224).contains(&first)
+        && !(first == 100 && (64..128).contains(&second)))
+    .then(|| SocketAddr::from((ip, 443)))
 }
 
 pub(crate) fn after_timeout(error: &Error, attempt: usize) -> Option<Duration> {
@@ -37,6 +83,14 @@ pub(crate) fn read<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternative_dns_rejects_local_and_reserved_destinations() {
+        for address in ["127.0.0.1", "10.0.0.1", "169.254.1.1", "100.64.0.1", "::1"] {
+            assert!(public_address(address).is_none());
+        }
+        assert_eq!(public_address("54.192.138.39").unwrap().port(), 443);
+    }
 
     #[test]
     fn read_reconnects_after_a_timed_out_http_request() {

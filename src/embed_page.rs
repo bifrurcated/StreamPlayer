@@ -328,6 +328,71 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "loads the public alesana69 7TV set and images through the local bridge"]
+    fn loopback_loads_alesana69_seven_set() {
+        use crate::services::{EmoteSet, Services};
+
+        let mut emotes = Vec::new();
+        let mut pages = 0;
+        let started = std::time::Instant::now();
+        Services::new()
+            .unwrap()
+            .load_emotes(
+                EmoteSet::SevenChannel,
+                "37083335",
+                &AtomicBool::new(false),
+                |page| {
+                    if pages == 0 {
+                        println!(
+                            "First channel page in {:.1}s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    pages += 1;
+                    emotes.extend(page);
+                },
+            )
+            .unwrap();
+        assert!(emotes.len() > 100);
+        println!(
+            "alesana69: {} channel emotes on {pages} pages",
+            emotes.len()
+        );
+        let page = EmbedPage::loopback(None).unwrap();
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(35))
+            .build()
+            .unwrap();
+        for emote in emotes.iter().take(4) {
+            let mut url = Url::parse(page.url()).unwrap().join("emote").unwrap();
+            url.query_pairs_mut().append_pair("url", &emote.url);
+            let result = http
+                .get(url)
+                .send()
+                .and_then(|response| response.error_for_status())
+                .unwrap_or_else(|error| panic!("{}: {error}", emote.code));
+            let mime = result.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = result.bytes().unwrap();
+            let animated_avif = mime == "image/avif" && bytes.get(4..12) == Some(b"ftypavis");
+            assert!(
+                image::guess_format(&bytes).is_ok() || animated_avif,
+                "{}",
+                emote.code
+            );
+            if emote.code == "catJAM" && mime == "image/webp" {
+                let image =
+                    image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+                assert!(image.has_animation());
+            }
+            println!("{}: {mime}, {} bytes", emote.code, bytes.len());
+        }
+    }
+
+    #[test]
     #[ignore = "downloads the public orkpod BTTV set through the local bridge"]
     fn loopback_loads_orkpod_bttv_emotes() {
         use crate::services::{EmoteSet, Services};

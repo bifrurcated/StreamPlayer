@@ -25,12 +25,13 @@ use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct Services {
     http: Client,
     artwork_http: Client,
+    seven_channel_route: Arc<Mutex<Option<(Instant, Client)>>>,
     session: Arc<Mutex<Option<auth::Session>>>,
     session_file: PathBuf,
     refresh_lock: Arc<Mutex<()>>,
@@ -87,6 +88,7 @@ impl Services {
         Ok(Self {
             http,
             artwork_http,
+            seven_channel_route: Arc::default(),
             session: Arc::new(Mutex::new(session)),
             refresh_lock: Arc::default(),
             session_file,

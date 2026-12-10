@@ -85,7 +85,7 @@ impl Relay {
 pub(crate) struct Transport {
     direct: OnceLock<Result<Client, reqwest::Error>>,
     prefer_ipv4: AtomicBool,
-    bttv_cache_until: Mutex<Option<Instant>>,
+    image_cache_hosts: Mutex<HashMap<String, Instant>>,
     preferred_hosts: Mutex<HashMap<String, Instant>>,
     relay: Mutex<Relay>,
 }
@@ -155,9 +155,15 @@ impl Transport {
             .get_or_init(|| builder(Duration::from_secs(2), Duration::from_secs(4)).build())
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        if let Some(cached) = bttv_cache_url(url) {
-            return self.bttv(client, url, &cached, max_bytes);
+        let load_direct = || self.download_direct(client, url, max_bytes);
+        if let Some(cached) = image_cache_url(url) {
+            let host = url.host_str().expect("validated emote host");
+            return self.with_image_cache(client, host, &cached, max_bytes, load_direct);
         }
+        load_direct()
+    }
+
+    fn download_direct(&self, client: &Client, url: &Url, max_bytes: u64) -> Result<Vec<u8>> {
         if url.host_str() != Some(SEVEN_PRIMARY) {
             return download(client, url, max_bytes);
         }
@@ -179,7 +185,14 @@ impl Transport {
         }
     }
 
-    fn bttv(&self, client: &Client, url: &Url, cached: &Url, max_bytes: u64) -> Result<Vec<u8>> {
+    fn with_image_cache(
+        &self,
+        client: &Client,
+        host: &str,
+        cached: &Url,
+        max_bytes: u64,
+        load_direct: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         let load_cached = || {
             let bytes = download(client, cached, max_bytes)?;
             ensure!(matches!(
@@ -188,25 +201,27 @@ impl Transport {
             ));
             Ok(bytes)
         };
-        let preferred_until = *self.bttv_cache_until.lock().unwrap();
+        let preferred_until = self.image_cache_hosts.lock().unwrap().get(host).copied();
         let prefer_cached = preferred_until.is_some_and(|until| Instant::now() < until);
         if prefer_cached {
             match load_cached() {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) if network_failure(&error) => {
-                    let mut preference = self.bttv_cache_until.lock().unwrap();
-                    if *preference == preferred_until {
-                        *preference = None;
+                    let mut preferences = self.image_cache_hosts.lock().unwrap();
+                    if preferences.get(host).copied() == preferred_until {
+                        preferences.remove(host);
                     }
                 }
                 Err(_) => {}
             }
         }
-        match download(client, url, max_bytes) {
+        match load_direct() {
             Err(error) if !prefer_cached && network_failure(&error) => match load_cached() {
                 Ok(bytes) => {
-                    *self.bttv_cache_until.lock().unwrap() =
-                        Some(Instant::now() + PROXY_PREFERENCE);
+                    self.image_cache_hosts
+                        .lock()
+                        .unwrap()
+                        .insert(host.to_owned(), Instant::now() + PROXY_PREFERENCE);
                     Ok(bytes)
                 }
                 Err(_) => Err(error),
@@ -224,15 +239,23 @@ impl Transport {
     }
 }
 
-fn bttv_cache_url(original: &Url) -> Option<Url> {
-    if original.host_str() != Some(BTTV) || !EmoteCache::is_emote_url(original.as_str()) {
+fn image_cache_url(original: &Url) -> Option<Url> {
+    if !EmoteCache::is_emote_url(original.as_str()) {
         return None;
     }
     let (id, size) = original.path().strip_prefix("/emote/")?.split_once('/')?;
-    if id.is_empty()
-        || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || !matches!(size, "1x.webp" | "2x.webp" | "3x.webp" | "1x" | "2x" | "3x")
-    {
+    let valid = match original.host_str() {
+        Some(BTTV) => {
+            id.bytes().all(|b| b.is_ascii_hexdigit())
+                && matches!(size, "1x.webp" | "2x.webp" | "3x.webp" | "1x" | "2x" | "3x")
+        }
+        Some(SEVEN_PRIMARY) => {
+            id.bytes().all(|b| b.is_ascii_alphanumeric())
+                && matches!(size, "1x.webp" | "2x.webp" | "3x.webp" | "4x.webp")
+        }
+        _ => false,
+    };
+    if id.is_empty() || !valid {
         return None;
     }
     let mut url = Url::parse("https://wsrv.nl/").expect("fixed image cache URL");
@@ -344,21 +367,27 @@ mod tests {
     };
 
     #[test]
-    fn bttv_image_cache_only_accepts_public_emote_urls_and_requests_all_frames() {
-        let original = Url::parse("https://cdn.betterttv.net/emote/abcdef/2x.webp").unwrap();
-        let cached = bttv_cache_url(&original).unwrap();
-        assert_eq!(cached.host_str(), Some("wsrv.nl"));
-        assert_eq!(cached.query_pairs().count(), 3);
-        for (key, expected) in [("url", original.as_str()), ("output", "webp"), ("n", "-1")] {
-            assert!(cached.query_pairs().any(|(k, v)| k == key && v == expected));
+    fn image_cache_only_accepts_public_emote_urls_and_requests_all_frames() {
+        for address in [
+            "https://cdn.betterttv.net/emote/abcdef/2x.webp",
+            "https://cdn.7tv.app/emote/01F6MQ33FG000FFJ97ZB8MWV52/1x.webp",
+        ] {
+            let original = Url::parse(address).unwrap();
+            let cached = image_cache_url(&original).unwrap();
+            assert_eq!(cached.host_str(), Some("wsrv.nl"));
+            assert_eq!(cached.query_pairs().count(), 3);
+            for (key, expected) in [("url", original.as_str()), ("output", "webp"), ("n", "-1")] {
+                assert!(cached.query_pairs().any(|(k, v)| k == key && v == expected));
+            }
         }
         for address in [
             "https://cdn.betterttv.net/emote/abcdef/2x.webp?token=secret",
             "https://cdn.betterttv.net/emote/abcdef/unrelated.webp",
             "https://cdn.betterttv.net/emote/abc%2Fdef/2x.webp",
-            "https://cdn.7tv.app/emote/abcdef/2x.webp",
+            "https://cdn.7tv.app/emote/abcdef/1x_static.webp",
+            "https://cdn.7tv.app.example/emote/abcdef/1x.webp",
         ] {
-            assert!(bttv_cache_url(&Url::parse(address).unwrap()).is_none());
+            assert!(image_cache_url(&Url::parse(address).unwrap()).is_none());
         }
     }
 

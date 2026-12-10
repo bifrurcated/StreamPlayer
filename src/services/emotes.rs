@@ -4,10 +4,13 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const SEVENTV: &str = "https://7tv.io/v3";
+const SEVEN_API_HOST: &str = "api.7tv.app";
+const SEVEN_CHANNEL_API: &str = "https://api.7tv.app/v4/gql";
+const SEVEN_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ASSET: u64 = 8 * 1024 * 1024;
 const SET_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -46,11 +49,6 @@ impl Services {
                     .timeout(SET_TIMEOUT)
                     .send()?;
                 page(seven_v3_emotes(&response_json(response)?));
-            }
-            EmoteSet::SevenChannel if crate::OFFICIAL_ONLY => {
-                if !cancel.load(Ordering::Acquire) {
-                    page(self.seven_channel_rest(channel_id)?);
-                }
             }
             EmoteSet::SevenChannel => {
                 if let Err(error) = self.load_channel_emotes(channel_id, cancel, &mut page) {
@@ -198,21 +196,10 @@ impl Services {
         }"#;
         let mut page = 1;
         while !cancel.load(Ordering::Acquire) {
-            let request_page = || {
-                self.artwork_http
-                    .post("https://7tv.io/v4/gql")
-                    .json(&json!({"query":QUERY, "variables":{"id":channel_id, "page":page}}))
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .and_then(|r| r.error_for_status())
-                    .and_then(|r| r.json::<Value>())
-            };
-            let result = match request_page() {
-                Err(e) if e.status().is_none() && !cancel.load(Ordering::Acquire) => {
-                    request_page()?
-                }
-                other => other?,
-            };
+            let result = self.seven_channel_page(
+                &json!({"query":QUERY, "variables":{"id":channel_id, "page":page}}),
+                cancel,
+            )?;
             if let Some(message) = result["errors"][0]["message"].as_str() {
                 bail!("7TV. {message}");
             }
@@ -244,6 +231,77 @@ impl Services {
             page += 1;
         }
         Ok(())
+    }
+
+    fn seven_channel_page(&self, payload: &Value, cancel: &AtomicBool) -> Result<Value> {
+        use reqwest::blocking::Client;
+        let request = |client: &Client| {
+            client
+                .post(SEVEN_CHANNEL_API)
+                .json(payload)
+                .timeout(SEVEN_PAGE_TIMEOUT)
+                .send()?
+                .error_for_status()?
+                .json::<Value>()
+        };
+        let retryable = |error: &reqwest::Error| {
+            error.is_connect()
+                || error.is_timeout()
+                || error.is_body()
+                || error.is_decode()
+                || error
+                    .status()
+                    .is_some_and(|status| status.is_server_error())
+        };
+        let cached = self
+            .seven_channel_route
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(until, _)| Instant::now() < *until)
+            .cloned();
+        let primary = cached
+            .as_ref()
+            .map_or(&self.artwork_http, |(_, client)| client);
+        let mut error = match request(primary) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if !retryable(&error)
+            || cancel.load(Ordering::Acquire)
+            || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        {
+            return Err(error.into());
+        }
+        let Ok(addresses) =
+            crate::network_retry::public_ipv4_routes(&self.artwork_http, SEVEN_API_HOST)
+        else {
+            return Err(error.into());
+        };
+        for address in addresses {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            // Resolve only the official API hostname and leave HTTPS verification in place.
+            let client = Client::builder()
+                .http1_only()
+                .user_agent("StreamPlayer/1.0")
+                .connect_timeout(Duration::from_secs(3))
+                .resolve(SEVEN_API_HOST, address)
+                .build()?;
+            match request(&client) {
+                Ok(value) => {
+                    *self.seven_channel_route.lock().unwrap() =
+                        Some((Instant::now() + Duration::from_secs(300), client));
+                    return Ok(value);
+                }
+                Err(next) if retryable(&next) => error = next,
+                Err(next) => return Err(next.into()),
+            }
+        }
+        Err(error.into())
     }
 
     pub fn asset(&self, url: &str) -> Result<Vec<u8>> {
