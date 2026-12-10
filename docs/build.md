@@ -52,7 +52,7 @@ cargo test --release --locked
 
 - `libmpv-2.dll` находится в корне архива `mpv-dev-x86_64-20261111-git-bcde6b93cc.7z`. [Сборка mpv от shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111)
 - `vulkan-1.dll` находится в папке `x64` внутри `VulkanRT-X64-1.4.357.0-Components.zip`. [Vulkan Runtime 1.4.357.0 от LunarG](https://vulkan.lunarg.com/sdk/home)
-- В `telegram-runtime` входят `tor.exe`, `lyrebird.exe` и их лицензии. Для локального запуска из Cargo скопируйте эту папку рядом с `stream-player.exe`. [Tor Expert Bundle 16.0.3](https://dist.torproject.org/torbrowser/16.0.3/)
+- В `telegram-runtime` входят `tor.exe`, `lyrebird.exe` и их лицензии. Для локального запуска из Cargo скопируйте эту папку рядом с `stream-player.exe`. [Tor Expert Bundle 16.0.3](https://archive.torproject.org/tor-package-archive/torbrowser/16.0.3/)
 
 В PowerShell 7.3 или новее команда `.\packaging\fetch-runtime.ps1 -Destination dist/hls-runtime` загружает эти архивы и проверяет их SHA-256. Упаковщик проверяет хеши обеих DLL и добавляет загрузчик WebView2 из зависимости, закреплённой в `Cargo.lock`. Можно передать другую папку через `-HlsRuntimeDirectory`. Если `dist/hls-runtime` отсутствует, упаковщик ищет DLL в последней распакованной сборке в `dist`.
 

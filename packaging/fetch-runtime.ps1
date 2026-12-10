@@ -6,7 +6,7 @@ $output = [IO.Directory]::CreateDirectory($Destination).FullName
 $work = [IO.Directory]::CreateTempSubdirectory('StreamPlayer-runtime-').FullName
 try {
     $tor = Join-Path $work 'tor-expert-bundle.tar.gz'
-    Invoke-WebRequest 'https://dist.torproject.org/torbrowser/16.0.3/tor-expert-bundle-windows-x86_64-16.0.3.tar.gz' -OutFile $tor
+    Invoke-WebRequest 'https://archive.torproject.org/tor-package-archive/torbrowser/16.0.3/tor-expert-bundle-windows-x86_64-16.0.3.tar.gz' -OutFile $tor
     & (Join-Path $PSScriptRoot 'telegram-runtime.ps1') -Archive $tor -Destination $output
     $mpv = Join-Path $work 'mpv.7z'
     $vulkan = Join-Path $work 'vulkan.zip'

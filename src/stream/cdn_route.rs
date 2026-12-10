@@ -8,23 +8,37 @@ pub(super) struct CdnRoute {
     direct: Option<Client>,
     active: Option<(String, Client)>,
     attempted: Option<(String, Instant)>,
+    startup_checked: bool,
     slow: bool,
 }
 
 impl CdnRoute {
+    pub(super) fn check_startup(
+        &mut self,
+        primary: &HlsClient,
+        host: &str,
+        playlist: &[Segment],
+    ) -> bool {
+        if self.startup_checked {
+            return false;
+        }
+        let Some(sample) = completed_sample(host, playlist) else {
+            return false;
+        };
+        self.startup_checked = true;
+        self.slow = verify_speed(primary, sample).is_err();
+        if self.slow {
+            self.client(primary, host, playlist);
+        }
+        true
+    }
+
     pub(super) fn client<'a>(
         &'a mut self,
         primary: &'a HlsClient,
-        next: &Segment,
+        host: &str,
         playlist: &[Segment],
     ) -> &'a Client {
-        let url = &next.resource.url;
-        let Some(host) = cdn_host(url) else {
-            return primary;
-        };
-        if !primary.windows_lookup {
-            return primary;
-        }
         if self
             .active
             .as_ref()
@@ -38,12 +52,7 @@ impl CdnRoute {
                 last == host && when.elapsed() < Duration::from_secs(60)
             })
         {
-            let sample = playlist.iter().rev().find(|segment| {
-                !segment.prefetch
-                    && segment.resource.range.is_none()
-                    && cdn_host(&segment.resource.url) == Some(host)
-            });
-            if let Some(sample) = sample {
+            if let Some(sample) = completed_sample(host, playlist) {
                 self.attempted = Some((host.to_owned(), Instant::now()));
                 self.active = probe(primary, host, sample)
                     .ok()
@@ -69,6 +78,22 @@ impl CdnRoute {
             self.active = None;
         }
         self.slow = result.is_err() || elapsed.as_millis() > media_ms.max(0) as u128 + 500;
+    }
+}
+
+fn completed_sample<'a>(host: &str, playlist: &'a [Segment]) -> Option<&'a Segment> {
+    playlist.iter().rev().find(|segment| {
+        !segment.prefetch
+            && segment.resource.range.is_none()
+            && cdn_host(&segment.resource.url) == Some(host)
+    })
+}
+
+pub(super) fn direct_host<'a>(primary: &HlsClient, url: &'a Url) -> Option<&'a str> {
+    if primary.windows_lookup {
+        cdn_host(url)
+    } else {
+        None
     }
 }
 
@@ -119,19 +144,35 @@ fn probe(primary: &HlsClient, host: &str, sample: &Segment) -> Result<Client> {
         .resolve_to_addrs(host, &addresses)
         .build()?;
     // Keep the segment URL, TLS hostname and certificate verification when trying another address.
+    verify_speed(&alternate, sample)?;
+    Ok(alternate)
+}
+
+fn verify_speed(client: &Client, sample: &Segment) -> Result<()> {
+    let budget = Duration::from_millis(sample.duration.clamp(800, 2200) as u64);
+    let started = Instant::now();
     let response = http(
-        alternate
+        client
             .get(sample.resource.url.clone())
-            .timeout(Duration::from_millis(
-                sample.duration.clamp(800, 2200) as u64
-            ))
+            .timeout(budget)
             .send(),
     )?;
+    let mut body = response.take(MAX_SEGMENT as u64 + 1);
+    let mut block = [0; 32 * 1024];
+    let mut bytes = 0;
+    loop {
+        let count = body.read(&mut block)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count;
+        anyhow::ensure!(started.elapsed() < budget, "slow CDN probe");
+    }
     anyhow::ensure!(
-        !read_limited(response, MAX_SEGMENT as u64)?.is_empty(),
-        "empty CDN probe"
+        (1..=MAX_SEGMENT).contains(&bytes) && started.elapsed() < budget,
+        "incomplete CDN probe"
     );
-    Ok(alternate)
+    Ok(())
 }
 
 #[cfg(test)]

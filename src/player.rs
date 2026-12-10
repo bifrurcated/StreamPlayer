@@ -503,16 +503,17 @@ impl Player {
                 },
             });
         self.cancel = Some(cancel);
-        let options = match delivery {
-            LiveDelivery::LowLatency => "profile=low-latency,cache=no,demuxer-readahead-secs=0.1",
-            LiveDelivery::Adaptive { .. } => "cache=yes,cache-secs=4,demuxer-readahead-secs=4,cache-pause-initial=no,cache-pause-wait=1",
-            LiveDelivery::BufferedVideo { low_latency: true } => "cache=yes,cache-secs=6,demuxer-readahead-secs=6,cache-pause-initial=yes,cache-pause-wait=2",
-            LiveDelivery::BufferedVideo { low_latency: false } => "cache=yes,cache-secs=10,demuxer-readahead-secs=10,cache-pause-initial=yes,cache-pause-wait=4",
-            LiveDelivery::Stable => "cache=yes,cache-secs=3,demuxer-readahead-secs=3,cache-pause-initial=yes,cache-pause-wait=1",
-            LiveDelivery::ProxyVideo => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=no,cache-pause-wait=1",
-            LiveDelivery::Parallel => "cache=yes,cache-secs=16,demuxer-readahead-secs=16,cache-pause-initial=yes,cache-pause-wait=6",
+        let options = if let Some(buffer) = delivery.buffer() {
+            let start = if buffer.wait_at_start { "yes" } else { "no" };
+            format!(
+                "cache=yes,cache-secs={max},demuxer-readahead-secs={max},cache-pause-initial={start},cache-pause-wait={wait}",
+                max = buffer.max_secs,
+                wait = buffer.pause_secs
+            )
+        } else {
+            "profile=low-latency,cache=no,demuxer-readahead-secs=0.1".into()
         };
-        let result = self.load(&url, options);
+        let result = self.load(&url, &options);
         if result.is_err() {
             self.cancel_reader();
         }
@@ -608,6 +609,11 @@ impl Player {
     pub(crate) fn decoded_height_and_drops(&self) -> Option<(u32, u64)> {
         let height = self.number(c"width")?.min(self.number(c"height")?) as u32;
         Some((height, self.number(c"frame-drop-count")? as u64))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_seconds(&self) -> f64 {
+        self.number(c"demuxer-cache-duration").unwrap_or_default()
     }
 
     pub fn take_events(&mut self) -> Vec<PlayerEvent> {

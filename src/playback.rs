@@ -1073,8 +1073,8 @@ fn live_delivery(variant: &Variant, low_latency: bool, automatic: bool) -> LiveD
     if automatic && !variant.audio_only {
         LiveDelivery::Adaptive { low_latency }
     } else if !variant.audio_only && variant.height >= 1080 {
-        LiveDelivery::Parallel
-    } else if !variant.audio_only && variant.height >= 720 {
+        LiveDelivery::Parallel { low_latency }
+    } else if !variant.audio_only {
         LiveDelivery::BufferedVideo { low_latency }
     } else if low_latency {
         LiveDelivery::LowLatency
@@ -1430,24 +1430,33 @@ mod tests {
         let mut audio = rendition(0, "");
         audio.audio_only = true;
         assert!(idle.choice(ProxyQuality::FullHd, &[audio]).is_none());
-        assert!(live_delivery(&hd, true, false) == LiveDelivery::Parallel);
     }
 
     #[test]
-    fn fixed_720_uses_a_buffer_and_keeps_the_selected_latency_mode() {
-        let hd = rendition(720, "H.264");
-        let sd = rendition(480, "H.264");
+    fn fixed_video_uses_a_buffer_and_keeps_the_selected_latency_mode() {
         for low_latency in [true, false] {
-            assert!(
-                live_delivery(&hd, low_latency, false)
-                    == LiveDelivery::BufferedVideo { low_latency }
-            );
-            assert!(
-                live_delivery(&hd, low_latency, true) == LiveDelivery::Adaptive { low_latency }
-            );
+            for height in [160, 360, 480, 720] {
+                let video = rendition(height, "H.264");
+                assert!(
+                    live_delivery(&video, low_latency, false)
+                        == LiveDelivery::BufferedVideo { low_latency }
+                );
+                assert!(
+                    live_delivery(&video, low_latency, true)
+                        == LiveDelivery::Adaptive { low_latency }
+                );
+            }
+            for height in [1080, 1440] {
+                assert!(
+                    live_delivery(&rendition(height, "H.264"), low_latency, false)
+                        == LiveDelivery::Parallel { low_latency }
+                );
+            }
         }
-        assert!(live_delivery(&sd, true, false) == LiveDelivery::LowLatency);
-        assert!(live_delivery(&sd, false, false) == LiveDelivery::Stable);
+        let mut audio = rendition(0, "");
+        audio.audio_only = true;
+        assert!(live_delivery(&audio, true, false) == LiveDelivery::LowLatency);
+        assert!(live_delivery(&audio, false, false) == LiveDelivery::Stable);
     }
 
     #[cfg(not(feature = "official-only"))]
@@ -1611,13 +1620,13 @@ mod tests {
                 .and_then(|height| height.parse().ok())
                 .unwrap_or(quality.height())
         };
-        let player = HlsPlayer::with_archive(
-            hwnd as isize,
-            egui::Context::default(),
-            &HlsSettings::default(),
-            false,
-        )
-        .unwrap();
+        let mut settings = HlsSettings::default();
+        if !through_proxy && std::env::var("TWITCH_TEST_LOW_LATENCY").as_deref() == Ok("0") {
+            settings.low_latency = false;
+        }
+        let player =
+            HlsPlayer::with_archive(hwnd as isize, egui::Context::default(), &settings, false)
+                .unwrap();
         player.set_muted(true).unwrap();
         player.open_channel(&login).unwrap();
         let sample_seconds = std::env::var("TWITCH_TEST_SAMPLE_SECONDS")
@@ -1633,6 +1642,7 @@ mod tests {
         let mut last_position = 0.;
         let mut last_advance = Instant::now();
         let mut longest_stall = Duration::ZERO;
+        let mut peak_cache = 0.0_f64;
         loop {
             assert!(
                 Instant::now() < deadline,
@@ -1710,13 +1720,16 @@ mod tests {
                     .filter(|p| *p > 0.)
                 {
                     let now = Instant::now();
-                    let (height, dropped) = s
-                        .player
-                        .as_ref()
-                        .unwrap()
-                        .decoded_height_and_drops()
-                        .expect("decoded video");
+                    let native = s.player.as_ref().unwrap();
+                    let (height, dropped) =
+                        native.decoded_height_and_drops().expect("decoded video");
                     assert_eq!(height, requested_height);
+                    peak_cache = peak_cache.max(native.buffered_seconds());
+                    if sample.is_none() {
+                        crate::diagnostics::log(
+                            serde_json::json!({"event":"hls-first-frame","height":height,"position":pos}),
+                        );
+                    }
                     let (start, first, initial_drops) = *sample.get_or_insert((now, pos, dropped));
                     if pos > last_position {
                         if last_position > 0. {
@@ -1727,7 +1740,7 @@ mod tests {
                     }
                     if now - start >= Duration::from_secs(sample_seconds) {
                         longest_stall = longest_stall.max(now - last_advance);
-                        eprintln!("{login} {height}p: {:.1}s presentation in {:.1}s, longest interval without advance {:.2}s, {} dropped frames", pos-first, (now-start).as_secs_f64(), longest_stall.as_secs_f64(), dropped.saturating_sub(initial_drops));
+                        eprintln!("{login} {height}p: {:.1}s presentation in {:.1}s, longest interval without advance {:.2}s, {} dropped frames, {:.1}s peak cache", pos-first, (now-start).as_secs_f64(), longest_stall.as_secs_f64(), dropped.saturating_sub(initial_drops), peak_cache);
                         assert!(pos > first + 1., "Video never advanced after buffering");
                         if require_realtime {
                             assert!(

@@ -1,6 +1,6 @@
 [package]
 name = "stream-player"
-version = "0.5.23"
+version = "0.5.24"
 edition = "2021"
 license = "MIT"
 description = "Portable desktop app for watching Twitch streams on Windows"
