@@ -89,20 +89,19 @@ impl TwitchPage {
     }
 }
 
-fn validate_https_link(url: &Url) -> Result<()> {
+pub(crate) fn is_web_link(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+pub(crate) fn open_web_link(url: &Url) -> Result<()> {
     ensure!(
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none(),
+        is_web_link(url),
         "{}",
         crate::i18n::text("Недопустимый адрес сайта")
     );
-    Ok(())
-}
-
-pub(crate) fn open_https_link(url: &Url) -> Result<()> {
-    validate_https_link(url)?;
     let wide: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
     let result = unsafe {
         ShellExecuteW(
@@ -127,6 +126,22 @@ pub(crate) fn open_https_link(url: &Url) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_links_allow_only_http_and_https_without_credentials() {
+        use super::{is_web_link, Url};
+        for address in ["http://example.org/post", "https://t.me/example/24"] {
+            assert!(is_web_link(&Url::parse(address).unwrap()));
+        }
+        for address in [
+            "file:///C:/",
+            "javascript:void(0)",
+            "tg://resolve?domain=example",
+            "https://user:password@example.org/",
+        ] {
+            assert!(!is_web_link(&Url::parse(address).unwrap()));
+        }
+    }
+
     #[test]
     fn twitch_viewer_destinations_keep_the_official_origin_and_playback_time() {
         use super::TwitchPage;

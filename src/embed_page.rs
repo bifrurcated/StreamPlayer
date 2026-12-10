@@ -328,6 +328,71 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "downloads the public orkpod BTTV set through the local bridge"]
+    fn loopback_loads_orkpod_bttv_emotes() {
+        use crate::services::{EmoteSet, Services};
+        use image::{codecs::gif::GifDecoder, codecs::webp::WebPDecoder, AnimationDecoder};
+        use std::io::Cursor;
+
+        let mut emotes = Vec::new();
+        Services::new()
+            .unwrap()
+            .load_emotes(
+                EmoteSet::BttvChannel,
+                "44162266",
+                &AtomicBool::new(false),
+                |page| {
+                    emotes.extend(page);
+                },
+            )
+            .unwrap();
+        assert!(emotes.iter().any(|emote| emote.animated));
+        assert!(emotes.iter().any(|emote| !emote.animated));
+        let page = EmbedPage::loopback(None).unwrap();
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        for emote in &emotes {
+            let mut url = Url::parse(page.url()).unwrap().join("emote").unwrap();
+            url.query_pairs_mut().append_pair("url", &emote.url);
+            let bytes = http
+                .get(url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.bytes())
+                .unwrap_or_else(|error| panic!("{}: {error}", emote.code));
+            image::load_from_memory(&bytes)
+                .unwrap_or_else(|error| panic!("{}: {error}", emote.code));
+            if emote.animated {
+                let animated = match image::guess_format(&bytes).unwrap() {
+                    image::ImageFormat::WebP => WebPDecoder::new(Cursor::new(&bytes))
+                        .unwrap()
+                        .has_animation(),
+                    image::ImageFormat::Gif => {
+                        GifDecoder::new(Cursor::new(&bytes))
+                            .unwrap()
+                            .into_frames()
+                            .take(2)
+                            .count()
+                            == 2
+                    }
+                    _ => false,
+                };
+                assert!(animated, "{} lost its animation", emote.code);
+            }
+        }
+        println!(
+            "orkpod: {} BTTV images decoded, {} animated, in {:.1}s",
+            emotes.len(),
+            emotes.iter().filter(|emote| emote.animated).count(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    #[test]
     fn loopback_serves_only_the_container_for_its_own_origin() {
         let page = EmbedPage::loopback(None).unwrap();
         let url = Url::parse(page.url()).unwrap();

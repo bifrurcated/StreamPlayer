@@ -15,6 +15,8 @@ use url::Url;
 
 const SEVEN_PRIMARY: &str = "cdn.7tv.app";
 const SEVEN_IPV4: &str = "ipv4-1.eu.cdn.7tv.app";
+const BTTV: &str = "cdn.betterttv.net";
+pub(super) const BTTV_IMAGE_PREFIX: &str = "https://cdn.betterttv.net/emote/";
 const MAX_IMAGE: u64 = 2 * 1024 * 1024;
 const PROXY_PREFERENCE: Duration = Duration::from_secs(60);
 
@@ -83,6 +85,7 @@ impl Relay {
 pub(crate) struct Transport {
     direct: OnceLock<Result<Client, reqwest::Error>>,
     prefer_ipv4: AtomicBool,
+    bttv_cache_until: Mutex<Option<Instant>>,
     preferred_hosts: Mutex<HashMap<String, Instant>>,
     relay: Mutex<Relay>,
 }
@@ -100,6 +103,10 @@ impl Transport {
     }
 
     pub(crate) fn fetch(&self, address: &str) -> Result<Vec<u8>> {
+        self.fetch_with_limit(address, MAX_IMAGE)
+    }
+
+    pub(super) fn fetch_with_limit(&self, address: &str, max_bytes: u64) -> Result<Vec<u8>> {
         ensure!(
             EmoteCache::is_emote_url(address),
             "unexpected emote address"
@@ -114,16 +121,16 @@ impl Transport {
                 .get(host)
                 .is_some_and(|at| Instant::now() < *at);
         if prefer_proxy {
-            match self.proxied(&url) {
+            match self.proxied(&url, max_bytes) {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) if error.is::<ProxyPending>() => return Err(error),
                 Err(_) => {
                     self.preferred_hosts.lock().unwrap().remove(host);
-                    return self.direct(&url);
+                    return self.direct(&url, max_bytes);
                 }
             }
         }
-        match self.direct(&url) {
+        match self.direct(&url, max_bytes) {
             Ok(bytes) => Ok(bytes),
             Err(error) if network_failure(&error) => {
                 // Poll the tunnel during its startup without repeating a timed-out CDN request.
@@ -131,7 +138,7 @@ impl Transport {
                     .lock()
                     .unwrap()
                     .insert(host.to_owned(), Instant::now() + Duration::from_secs(10));
-                let bytes = self.proxied(&url)?;
+                let bytes = self.proxied(&url, max_bytes)?;
                 self.preferred_hosts
                     .lock()
                     .unwrap()
@@ -142,14 +149,17 @@ impl Transport {
         }
     }
 
-    fn direct(&self, url: &Url) -> Result<Vec<u8>> {
+    fn direct(&self, url: &Url, max_bytes: u64) -> Result<Vec<u8>> {
         let client = self
             .direct
             .get_or_init(|| builder(Duration::from_secs(2), Duration::from_secs(4)).build())
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        if let Some(cached) = bttv_cache_url(url) {
+            return self.bttv(client, url, &cached, max_bytes);
+        }
         if url.host_str() != Some(SEVEN_PRIMARY) {
-            return download(client, url, MAX_IMAGE);
+            return download(client, url, max_bytes);
         }
         let mut ipv4 = url.clone();
         ipv4.set_host(Some(SEVEN_IPV4))?;
@@ -159,9 +169,9 @@ impl Transport {
         } else {
             (url, &ipv4)
         };
-        match try_formats(first, |url| download(client, url, MAX_IMAGE)) {
+        match try_formats(first, |url| download(client, url, max_bytes)) {
             Err(error) if network_failure(&error) => {
-                let bytes = try_formats(second, |url| download(client, url, MAX_IMAGE))?;
+                let bytes = try_formats(second, |url| download(client, url, max_bytes))?;
                 self.prefer_ipv4.store(!prefer_ipv4, Ordering::Relaxed);
                 Ok(bytes)
             }
@@ -169,13 +179,68 @@ impl Transport {
         }
     }
 
-    fn proxied(&self, url: &Url) -> Result<Vec<u8>> {
+    fn bttv(&self, client: &Client, url: &Url, cached: &Url, max_bytes: u64) -> Result<Vec<u8>> {
+        let load_cached = || {
+            let bytes = download(client, cached, max_bytes)?;
+            ensure!(matches!(
+                image::guess_format(&bytes),
+                Ok(image::ImageFormat::WebP)
+            ));
+            Ok(bytes)
+        };
+        let preferred_until = *self.bttv_cache_until.lock().unwrap();
+        let prefer_cached = preferred_until.is_some_and(|until| Instant::now() < until);
+        if prefer_cached {
+            match load_cached() {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if network_failure(&error) => {
+                    let mut preference = self.bttv_cache_until.lock().unwrap();
+                    if *preference == preferred_until {
+                        *preference = None;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        match download(client, url, max_bytes) {
+            Err(error) if !prefer_cached && network_failure(&error) => match load_cached() {
+                Ok(bytes) => {
+                    *self.bttv_cache_until.lock().unwrap() =
+                        Some(Instant::now() + PROXY_PREFERENCE);
+                    Ok(bytes)
+                }
+                Err(_) => Err(error),
+            },
+            result => result,
+        }
+    }
+
+    fn proxied(&self, url: &Url, max_bytes: u64) -> Result<Vec<u8>> {
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         // Leave most image workers available for the direct route.
         let _slot = SLOTS.try_acquire().map_err(|_| ProxyPending)?;
         let client = self.relay.lock().unwrap().client()?;
-        try_formats(url, |url| download(&client, url, MAX_IMAGE))
+        try_formats(url, |url| download(&client, url, max_bytes))
     }
+}
+
+fn bttv_cache_url(original: &Url) -> Option<Url> {
+    if original.host_str() != Some(BTTV) || !EmoteCache::is_emote_url(original.as_str()) {
+        return None;
+    }
+    let (id, size) = original.path().strip_prefix("/emote/")?.split_once('/')?;
+    if id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(size, "1x.webp" | "2x.webp" | "3x.webp" | "1x" | "2x" | "3x")
+    {
+        return None;
+    }
+    let mut url = Url::parse("https://wsrv.nl/").expect("fixed image cache URL");
+    url.query_pairs_mut()
+        .append_pair("url", original.as_str())
+        .append_pair("output", "webp")
+        .append_pair("n", "-1");
+    Some(url)
 }
 
 fn builder(connect: Duration, timeout: Duration) -> reqwest::blocking::ClientBuilder {
@@ -277,6 +342,25 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn bttv_image_cache_only_accepts_public_emote_urls_and_requests_all_frames() {
+        let original = Url::parse("https://cdn.betterttv.net/emote/abcdef/2x.webp").unwrap();
+        let cached = bttv_cache_url(&original).unwrap();
+        assert_eq!(cached.host_str(), Some("wsrv.nl"));
+        assert_eq!(cached.query_pairs().count(), 3);
+        for (key, expected) in [("url", original.as_str()), ("output", "webp"), ("n", "-1")] {
+            assert!(cached.query_pairs().any(|(k, v)| k == key && v == expected));
+        }
+        for address in [
+            "https://cdn.betterttv.net/emote/abcdef/2x.webp?token=secret",
+            "https://cdn.betterttv.net/emote/abcdef/unrelated.webp",
+            "https://cdn.betterttv.net/emote/abc%2Fdef/2x.webp",
+            "https://cdn.7tv.app/emote/abcdef/2x.webp",
+        ] {
+            assert!(bttv_cache_url(&Url::parse(address).unwrap()).is_none());
+        }
+    }
 
     #[test]
     fn missing_seven_image_uses_another_format_but_network_errors_use_another_route() {

@@ -118,14 +118,24 @@ impl Artwork {
         // if egui stops painting, for example while the window is minimized.
         let (out, done) = mpsc::sync_channel(3);
         let cache = emote_cache::EmoteCache::for_user();
+        let emotes = emote_transport::Transport::shared();
         for _ in 0..3 {
             let (jobs, out, services, ctx) =
                 (jobs.clone(), out.clone(), services.clone(), ctx.clone());
             let cache = cache.clone();
+            let emotes = emotes.clone();
             std::thread::spawn(move || loop {
                 let job = jobs.lock().unwrap().recv();
                 let Ok(url) = job else { break };
-                let img = cache.load(&url, || services.asset(&url)).ok();
+                let img = cache
+                    .load(&url, || {
+                        if url.starts_with(emote_transport::BTTV_IMAGE_PREFIX) {
+                            emotes.fetch_with_limit(&url, 8 * 1024 * 1024)
+                        } else {
+                            services.asset(&url)
+                        }
+                    })
+                    .ok();
                 if out.send((url, img)).is_err() {
                     break;
                 }

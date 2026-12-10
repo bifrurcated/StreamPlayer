@@ -1,6 +1,6 @@
 use super::{controller, AccountProfile, Apartment, HWND, RECT};
 use crate::telegram::TelegramChannel;
-use crate::twitch_page::TwitchPage;
+use crate::twitch_page::{is_web_link, open_web_link, TwitchPage};
 use anyhow::{Context, Result};
 use std::{
     cell::{Cell, RefCell},
@@ -22,7 +22,6 @@ enum Purpose {
     Clear,
     Viewer(TwitchPage),
     Telegram(Url),
-    PostLink(Url),
     TelegramReader(crate::telegram::reader::Reader),
 }
 
@@ -31,15 +30,12 @@ impl Purpose {
         match self {
             Self::Clear => None,
             Self::Viewer(page) => Some(page.as_str()),
-            Self::Telegram(url) | Self::PostLink(url) => Some(url.as_str()),
+            Self::Telegram(url) => Some(url.as_str()),
             Self::TelegramReader(reader) => Some(reader.page.url()),
         }
     }
 
     fn allows(&self, uri: &str) -> bool {
-        if matches!(self, Self::PostLink(_)) {
-            return Url::parse(uri).is_ok_and(|url| web_link(&url));
-        }
         if let Self::TelegramReader(reader) = self {
             return uri == reader.page.url();
         }
@@ -53,10 +49,14 @@ impl Purpose {
                 && url.password().is_none()
                 && (start.host_str() == Some("web.telegram.org")
                     || path.eq_ignore_ascii_case(start.path())
-                    || path.rsplit_once('/').is_some_and(|(feed, id)| {
-                        feed.eq_ignore_ascii_case(start.path()) && id.parse::<u32>().is_ok()
-                    }))
+                    || preview_post_path(start, path))
         })
+    }
+
+    fn preview_post(&self, uri: &str) -> bool {
+        matches!(self, Self::Telegram(start) if start.host_str() == Some("t.me")
+            && Url::parse(uri).is_ok_and(|url| is_web_link(&url) && url.origin() == start.origin()
+                && preview_post_path(start, url.path().trim_end_matches('/'))))
     }
 
     fn retryable_navigation(&self, error: COREWEBVIEW2_WEB_ERROR_STATUS, http_status: i32) -> bool {
@@ -91,11 +91,10 @@ impl Purpose {
     }
 }
 
-fn web_link(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
+fn preview_post_path(start: &Url, path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(feed, id)| {
+        feed.eq_ignore_ascii_case(start.path()) && id.parse::<u32>().is_ok()
+    })
 }
 
 /// Account pages have no script injection, native bridge or player callbacks.
@@ -163,43 +162,12 @@ impl AccountView {
         )
     }
 
-    pub fn open_post_link(
-        parent: isize,
-        url: Url,
-        notify: impl Fn(Result<()>) + 'static,
-    ) -> Result<Rc<Self>> {
-        anyhow::ensure!(
-            web_link(&url),
-            "{}",
-            crate::i18n::text("Недопустимый адрес сайта")
-        );
-        Self::start(parent, None, Purpose::PostLink(url), notify)
-    }
-
     pub fn take_reader_link(&self) -> Option<Url> {
         if let Purpose::TelegramReader(reader) = &self.purpose {
             reader.link.take()
         } else {
             None
         }
-    }
-
-    pub fn link_origin(&self) -> Option<String> {
-        if !matches!(self.purpose, Purpose::PostLink(_)) {
-            return None;
-        }
-        let mut uri = PWSTR::null();
-        unsafe {
-            self.controller
-                .borrow()
-                .as_ref()?
-                .CoreWebView2()
-                .ok()?
-                .Source(&mut uri)
-                .ok()?;
-        }
-        let url = Url::parse(&CoTaskMemPWSTR::from(uri).to_string()).ok()?;
-        web_link(&url).then(|| url.origin().ascii_serialization())
     }
 
     pub fn update_reader(&self) -> Result<()> {
@@ -253,8 +221,6 @@ impl AccountView {
         let folder = if matches!(&purpose, Purpose::Telegram(url) if url.host_str() == Some("web.telegram.org"))
         {
             crate::app_data::directory().join("WebTelegram")
-        } else if matches!(purpose, Purpose::PostLink(_)) {
-            crate::app_data::directory().join("WebTelegramLinks")
         } else if let Some(proxy) = proxy {
             use sha2::{Digest, Sha256};
             // Two WebView2 environments may share a profile only with identical options.
@@ -379,19 +345,20 @@ impl AccountView {
                         return Ok(());
                     }
                 }
-                if !host.purpose.allows(&uri) {
+                let (mut clicked, mut redirected) = (BOOL::default(), BOOL::default());
+                unsafe {
+                    args.IsUserInitiated(&mut clicked)?;
+                    args.IsRedirected(&mut redirected)?;
+                }
+                if !host.purpose.allows(&uri)
+                    || (clicked.as_bool()
+                        && !redirected.as_bool()
+                        && host.purpose.preview_post(&uri))
+                {
                     unsafe {
                         args.SetCancel(true)?;
                     }
                     if host.purpose.start_url().is_some() {
-                        let mut clicked = BOOL::default();
-                        unsafe {
-                            args.IsUserInitiated(&mut clicked)?;
-                        }
-                        let mut redirected = BOOL::default();
-                        unsafe {
-                            args.IsRedirected(&mut redirected)?;
-                        }
                         if host.purpose.preview_landing(&uri)
                             && (!clicked.as_bool() || redirected.as_bool())
                         {
@@ -434,10 +401,9 @@ impl AccountView {
                     let uri = CoTaskMemPWSTR::from(address).to_string();
                     let mut clicked = BOOL::default();
                     args.IsUserInitiated(&mut clicked)?;
-                    if matches!(host.purpose, Purpose::PostLink(_)) && !clicked.as_bool() {
-                        return Ok(());
-                    }
-                    if host.purpose.allows(&uri) {
+                    if host.purpose.allows(&uri)
+                        && !(clicked.as_bool() && host.purpose.preview_post(&uri))
+                    {
                         view.Navigate(&HSTRING::from(uri))?;
                     } else if host.purpose.start_url().is_some() {
                         host.open_viewer_link(&uri, clicked.as_bool());
@@ -485,16 +451,6 @@ impl AccountView {
                     }
                     (host.notify)(Ok(()));
                 } else if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                    if let Purpose::PostLink(url) = &host.purpose {
-                        (host.notify)(Err(anyhow::anyhow!(
-                            "{}",
-                            crate::i18n::format(
-                                "Не удалось загрузить {0}",
-                                &[url.origin().ascii_serialization()]
-                            )
-                        )));
-                        return Ok(());
-                    }
                     (host.notify)(Err(anyhow::anyhow!(
                         "{}",
                         crate::i18n::format(
@@ -559,26 +515,20 @@ impl AccountView {
     }
 
     fn open_viewer_link(&self, uri: &str, clicked: bool) {
+        if !clicked {
+            return;
+        }
+        let Ok(url) = Url::parse(uri) else { return };
+        if !is_web_link(&url) {
+            return;
+        }
         if let Purpose::TelegramReader(reader) = &self.purpose {
-            if clicked {
-                if let Ok(url) = Url::parse(uri) {
-                    if web_link(&url) {
-                        reader.open_link(url);
-                    }
-                }
-            }
-            return;
-        }
-        if matches!(self.purpose, Purpose::PostLink(_)) {
-            return;
-        }
-        if clicked {
-            if let Ok(url) = Url::parse(uri) {
-                if url.scheme() == "https" {
-                    if let Err(error) = crate::twitch_page::open_https_link(&url) {
-                        (self.notify)(Err(error));
-                    }
-                }
+            reader.open_link(url);
+        } else if url.scheme() == "https"
+            || matches!(&self.purpose, Purpose::Telegram(start) if start.host_str() == Some("t.me"))
+        {
+            if let Err(error) = open_web_link(&url) {
+                (self.notify)(Err(error));
             }
         }
     }
@@ -649,6 +599,9 @@ mod tests {
         assert!(preview.allows("https://t.me/s/example?before=30"));
         assert!(preview.allows("https://t.me/s/example/24"));
         assert!(preview.allows("https://t.me/s/Example/24"));
+        assert!(preview.preview_post("https://t.me/s/Example/24"));
+        assert!(!preview.preview_post("https://t.me/s/example?before=30"));
+        assert!(!preview.preview_post("https://t.me/s/another/24"));
         assert!(preview.preview_landing("https://t.me/example"));
         for link in [
             "https://t.me/example",

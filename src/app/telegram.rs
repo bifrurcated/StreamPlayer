@@ -15,7 +15,7 @@ pub(crate) struct TelegramHistory {
     selected: usize,
     web_client: bool,
     web_proxy: Option<WebProxy>,
-    links: Vec<url::Url>,
+    link_error: Option<String>,
     pub view: Option<Rc<AccountView>>,
     reader: bool,
     preview_started: Option<Instant>,
@@ -34,7 +34,6 @@ impl TelegramHistory {
             self.selected = index;
         } else {
             self.close();
-            self.links.clear();
             self.selected = 0;
             self.web_client = false;
             self.reader = false;
@@ -45,6 +44,7 @@ impl TelegramHistory {
     pub fn close(&mut self) {
         self.web_proxy = None;
         self.preview_started = None;
+        self.link_error = None;
         if self.view.take().is_some() || self.result.borrow().is_some() {
             self.result = Default::default();
         }
@@ -59,8 +59,9 @@ impl TelegramHistory {
     ) -> Option<egui::Rect> {
         let mut selected = self.selected;
         if let Some(url) = self.view.as_ref().and_then(|v| v.take_reader_link()) {
-            self.close();
-            self.links.push(url);
+            self.link_error = crate::twitch_page::open_web_link(&url)
+                .err()
+                .map(|error| error.to_string());
         }
         ui.horizontal_wrapped(|ui| {
             for (index, source) in self.sources.iter().enumerate() {
@@ -71,37 +72,29 @@ impl TelegramHistory {
                     selected = index;
                 }
             }
-            let button = if self.web_client || !self.links.is_empty() {
+            let button = if self.web_client {
                 "‹  Назад"
             } else {
                 "Telegram Web"
             };
             if ui.button(crate::i18n::text(button)).clicked() {
                 self.close();
-                if self.links.pop().is_none() {
-                    self.web_client = !self.web_client;
-                }
+                self.web_client = !self.web_client;
             }
-            if let Some(url) = self.links.last() {
-                ui.label(
-                    self.view
-                        .as_ref()
-                        .and_then(|v| v.link_origin())
-                        .unwrap_or_else(|| url.origin().ascii_serialization()),
-                );
+            if let Some(error) = &self.link_error {
+                ui.label(error);
             }
         });
         if selected != self.selected {
             self.close();
             self.selected = selected;
-            self.links.clear();
             self.web_client = false;
             self.reader = false;
         }
         if prefs.telegram_proxy.trim().is_empty() {
             self.reader = true;
         }
-        if !self.web_client && !self.reader && self.links.is_empty() {
+        if !self.web_client && !self.reader {
             let switch = match self.result.borrow().as_ref() {
                 Some(result) => result.is_err(),
                 None => self
@@ -124,25 +117,7 @@ impl TelegramHistory {
                 result.replace(Some(reply(r)));
                 ctx.request_repaint();
             };
-            let opened = if let Some(link) = self.links.last() {
-                if let Some(channel) = TelegramChannel::from_link(link) {
-                    let cursor = link
-                        .path_segments()
-                        .and_then(|mut s| s.next_back())
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .and_then(|n| n.checked_add(1))
-                        .unwrap_or(0);
-                    AccountView::open_telegram_reader(
-                        parent,
-                        &channel,
-                        cursor,
-                        ui.ctx().clone(),
-                        notify,
-                    )
-                } else {
-                    AccountView::open_post_link(parent, link.clone(), notify)
-                }
-            } else if self.reader && !self.web_client {
+            let opened = if self.reader && !self.web_client {
                 AccountView::open_telegram_reader(parent, source, 0, ui.ctx().clone(), notify)
             } else {
                 let proxy = if self.web_client {
@@ -218,7 +193,7 @@ impl TelegramHistory {
         match result.as_ref() {
             Some(Ok(())) => Some(ui.available_rect_before_wrap()),
             Some(Err(error)) => {
-                if !self.reader && !self.web_client && self.links.is_empty() {
+                if !self.reader && !self.web_client {
                     ui.spinner();
                     return None;
                 }
