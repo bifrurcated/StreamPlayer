@@ -18,11 +18,15 @@ use windows::{
     Win32::UI::WindowsAndMessaging::GetClientRect,
 };
 
+mod recommendations;
+pub(crate) use recommendations::RecommendationView;
+
 enum Purpose {
     Clear,
     Viewer(TwitchPage),
     Telegram(Url),
     TelegramReader(crate::telegram::reader::Reader),
+    Recommendations,
 }
 
 impl Purpose {
@@ -32,10 +36,14 @@ impl Purpose {
             Self::Viewer(page) => Some(page.as_str()),
             Self::Telegram(url) => Some(url.as_str()),
             Self::TelegramReader(reader) => Some(reader.page.url()),
+            Self::Recommendations => Some(recommendations::DIRECTORY),
         }
     }
 
     fn allows(&self, uri: &str) -> bool {
+        if matches!(self, Self::Recommendations) {
+            return uri == recommendations::DIRECTORY;
+        }
         if let Self::TelegramReader(reader) = self {
             return uri == reader.page.url();
         }
@@ -53,6 +61,10 @@ impl Purpose {
         })
     }
 
+    fn uses_linked_profile(&self) -> bool {
+        matches!(self, Self::Viewer(_) | Self::Recommendations)
+    }
+
     fn preview_post(&self, uri: &str) -> bool {
         matches!(self, Self::Telegram(start) if start.host_str() == Some("t.me")
             && Url::parse(uri).is_ok_and(|url| is_web_link(&url) && url.origin() == start.origin()
@@ -60,7 +72,9 @@ impl Purpose {
     }
 
     fn retryable_navigation(&self, error: COREWEBVIEW2_WEB_ERROR_STATUS, http_status: i32) -> bool {
-        if matches!(self, Self::Telegram(start) if start.host_str() == Some("web.telegram.org")) {
+        if matches!(self, Self::Recommendations)
+            || matches!(self, Self::Telegram(start) if start.host_str() == Some("web.telegram.org"))
+        {
             if http_status >= 400 {
                 return matches!(http_status, 502 | 503 | 504);
             }
@@ -212,8 +226,8 @@ impl AccountView {
         proxy: Option<&str>,
         notify: impl Fn(Result<()>) + 'static,
     ) -> Result<Rc<Self>> {
-        let lease = match (&purpose, slot) {
-            (Purpose::Viewer(_), Some(AccountProfile::Edge(profile))) => {
+        let lease = match slot {
+            Some(AccountProfile::Edge(profile)) if purpose.uses_linked_profile() => {
                 Some(profile.webview_lease()?)
             }
             _ => None,
@@ -302,7 +316,9 @@ impl AccountView {
         slot: Option<AccountProfile>,
     ) -> Result<()> {
         let view = unsafe { ctrl.CoreWebView2()? };
-        if let (Purpose::Viewer(_), Some(AccountProfile::Edge(profile))) = (&self.purpose, slot) {
+        if let Some(AccountProfile::Edge(profile)) =
+            slot.filter(|_| self.purpose.uses_linked_profile())
+        {
             let mut pid = 0;
             unsafe {
                 view.BrowserProcessId(&mut pid)?;
@@ -499,6 +515,22 @@ impl AccountView {
 
     pub fn resize(&self) -> Result<()> {
         if let Some(ctrl) = self.controller.borrow().as_ref() {
+            if matches!(self.purpose, Purpose::Recommendations) {
+                unsafe {
+                    ctrl.SetIsVisible(false)?;
+                    // Use the desktop sidebar markup even inside the hidden parent.
+                    ctrl.SetBounds(RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1600,
+                        bottom: 900,
+                    })?;
+                    if let Ok(view) = ctrl.CoreWebView2()?.cast::<ICoreWebView2_8>() {
+                        view.SetIsMuted(true)?;
+                    }
+                }
+                return Ok(());
+            }
             let mut rect = RECT::default();
             unsafe {
                 GetClientRect(self.parent, &mut rect)?;
@@ -515,7 +547,7 @@ impl AccountView {
     }
 
     fn open_viewer_link(&self, uri: &str, clicked: bool) {
-        if !clicked {
+        if !clicked || matches!(self.purpose, Purpose::Recommendations) {
             return;
         }
         let Ok(url) = Url::parse(uri) else { return };

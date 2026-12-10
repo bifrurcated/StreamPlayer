@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
-fn pump_until(ready: impl FnMut() -> bool) {
+pub(super) fn pump_until(ready: impl FnMut() -> bool) {
     pump_for(Duration::from_secs(30), ready);
 }
 
@@ -66,7 +66,7 @@ fn marker_count(view: ICoreWebView2) -> u32 {
     count.get().unwrap()
 }
 
-fn isolated_window() -> windows_sys::Win32::Foundation::HWND {
+pub(super) fn isolated_window() -> windows_sys::Win32::Foundation::HWND {
     // Refuse to clear a profile unless the caller supplied a fresh test directory.
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
         .canonicalize()
@@ -239,6 +239,30 @@ fn account_and_player_share_only_the_selected_profile() {
     unsafe {
         DestroyWindow(hwnd);
     }
+}
+
+#[test]
+#[ignore = "requires Twitch, WebView2 and an isolated guest profile"]
+fn hidden_directory_reads_ordered_twitch_recommendations() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    let hwnd = isolated_window();
+    let mut feed = RecommendationView::new(hwnd as isize, None).unwrap();
+    let mut cards = None;
+    pump_until(|| {
+        cards = feed.poll(Instant::now());
+        cards.is_some()
+    });
+    let cards = cards.unwrap();
+    assert!(cards.len() >= 2, "Twitch recommendations did not load");
+    assert!(cards.iter().all(|card| card.live && !card.login.is_empty()));
+    assert!(cards.iter().any(|card| !card.game.is_empty()));
+    eprintln!(
+        "Twitch sidebar order: {:?}",
+        cards.iter().map(|card| &card.login).collect::<Vec<_>>()
+    );
+    drop(feed);
+    unsafe { DestroyWindow(hwnd) };
 }
 
 #[test]

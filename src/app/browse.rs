@@ -2,10 +2,12 @@ use super::*;
 use crate::services::discovery::{
     CardPage, CategoryCard, CategoryPage, ChannelCard, DirectoryPage,
 };
+use crate::web_player::RecommendationView;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum FeedKind {
     Home,
+    WebRecommendations,
     Related,
     Following,
     Search,
@@ -63,12 +65,16 @@ impl<T: Default> Cards<T> {
 
 pub(super) const SIDEBAR_PAGE_SIZE: usize = 5;
 const FOLLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const RECOMMENDATION_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub(super) struct Browse {
     sidebar_followed: usize,
     sidebar_recommended: usize,
     home: Cards,
+    web_recommendations: Cards,
+    recommendation_view: Option<RecommendationView>,
+    next_recommendations: Option<Instant>,
     related: Cards,
     following: Cards,
     pub next_follow_refresh: Option<Instant>,
@@ -136,6 +142,12 @@ impl Browse {
     }
 
     pub fn recommendations(&self, limit: usize) -> (FeedKind, Vec<&ChannelCard>) {
+        if !self.web_recommendations.items.is_empty() {
+            return (
+                FeedKind::WebRecommendations,
+                self.web_recommendations.items.iter().take(limit).collect(),
+            );
+        }
         let followed: std::collections::HashSet<_> = self
             .following
             .items
@@ -160,6 +172,7 @@ impl Browse {
     pub fn list(&self, kind: FeedKind) -> &Cards {
         match kind {
             FeedKind::Home => &self.home,
+            FeedKind::WebRecommendations => &self.web_recommendations,
             FeedKind::Related => &self.related,
             FeedKind::Following => &self.following,
             FeedKind::Search => &self.search,
@@ -170,6 +183,7 @@ impl Browse {
     fn list_mut(&mut self, kind: FeedKind) -> &mut Cards {
         match kind {
             FeedKind::Home => &mut self.home,
+            FeedKind::WebRecommendations => &mut self.web_recommendations,
             FeedKind::Related => &mut self.related,
             FeedKind::Following => &mut self.following,
             FeedKind::Search => &mut self.search,
@@ -178,6 +192,7 @@ impl Browse {
         }
     }
     pub fn invalidate_account(&mut self) {
+        self.reset_recommendations();
         self.following = Cards::default();
         self.next_follow_refresh = None;
         self.follow_read_count = 0;
@@ -194,6 +209,11 @@ impl Browse {
         self.category_streams = Cards::default();
         self.category_visible = 24;
         self.selected = None;
+    }
+    pub fn reset_recommendations(&mut self) {
+        self.recommendation_view = None;
+        self.web_recommendations = Cards::default();
+        self.next_recommendations = None;
     }
     pub fn finish(&mut self, kind: FeedKind, token: u64, result: Reply<CardPage>) {
         if kind == FeedKind::Hints {
@@ -272,6 +292,10 @@ fn search_term(input: &str) -> String {
 
 impl Desk {
     pub(super) fn fetch_cards(&mut self, kind: FeedKind, more: bool) {
+        if kind == FeedKind::WebRecommendations {
+            self.request_web_recommendations();
+            return;
+        }
         let query = if kind == FeedKind::Hints {
             &self.browse.typed
         } else {
@@ -305,6 +329,9 @@ impl Desk {
         self.job(move |s| {
             let page = match kind {
                 FeedKind::Home => s.featured(cursor.as_deref()),
+                FeedKind::WebRecommendations => {
+                    unreachable!("Website recommendations use WebView2")
+                }
                 FeedKind::Related => {
                     s.related_streams(followed.as_deref().unwrap_or_default(), cursor.as_deref())
                 }
@@ -457,7 +484,47 @@ impl Desk {
         self.job(move |s| Event::FollowRefresh(token, reply(s.refresh_following(current, count))));
     }
 
+    pub(super) fn request_web_recommendations(&mut self) {
+        self.browse.next_recommendations = None;
+    }
+
+    fn poll_web_recommendations(&mut self) {
+        let browse = &mut self.browse;
+        if crate::OFFICIAL_ONLY
+            || self.page != Page::Home
+            || self.fullscreen
+            || self.window.is_minimized()
+            || self.signing_out
+            || self.state.auth_cancel.is_some()
+            || (self.state.login.is_some() && self.web_profile.is_none())
+        {
+            browse.recommendation_view = None;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(view) = browse.recommendation_view.as_mut() {
+            if let Some(items) = view.poll(now) {
+                browse.recommendation_view = None;
+                browse.web_recommendations = Cards {
+                    items,
+                    loaded: true,
+                    ..Default::default()
+                };
+                browse.next_recommendations = Some(now + RECOMMENDATION_REFRESH_INTERVAL);
+            }
+        } else if browse.next_recommendations.is_none_or(|next| next <= now) {
+            match RecommendationView::new(self.auth_window.handle(), self.web_profile) {
+                Ok(view) => browse.recommendation_view = Some(view),
+                Err(_) => {
+                    browse.web_recommendations.items.clear();
+                    browse.next_recommendations = Some(now + RECOMMENDATION_REFRESH_INTERVAL);
+                }
+            }
+        }
+    }
+
     pub(super) fn poll_browse(&mut self) {
+        self.poll_web_recommendations();
         if !self.fullscreen && !self.window.is_minimized() {
             let follows = self.services.can_read_follows();
             if follows && !self.browse.following.loaded && !self.browse.following.loading {
@@ -717,6 +784,14 @@ mod tests {
             cards.iter().map(|c| c.login.as_str()).collect::<Vec<_>>(),
             ["similar"]
         );
+        browse.web_recommendations.items = vec![channel("site1", true), channel("site2", true)];
+        let (kind, cards) = browse.recommendations(5);
+        assert!(kind == FeedKind::WebRecommendations);
+        assert_eq!(
+            cards.iter().map(|c| c.login.as_str()).collect::<Vec<_>>(),
+            ["site1", "site2"]
+        );
+        browse.reset_recommendations();
         browse.related.items.retain(|c| c.login == "followed");
         let (kind, cards) = browse.recommendations(5);
         assert!(kind == FeedKind::Home);

@@ -22,6 +22,7 @@ impl Desk {
                             .clicked()
                         {
                             self.fetch_cards(FeedKind::Home, false);
+                            self.request_web_recommendations();
                             if self.services.can_read_follows() {
                                 self.fetch_cards(FeedKind::Following, false);
                             }
@@ -80,7 +81,13 @@ impl Desk {
                         .size(20.)
                         .strong(),
                 );
-                if self.browse.list(FeedKind::Related).error.is_some() {
+                if self
+                    .browse
+                    .list(FeedKind::WebRecommendations)
+                    .items
+                    .is_empty()
+                    && self.browse.list(FeedKind::Related).error.is_some()
+                {
                     self.home_feed_status(ui, FeedKind::Related, "");
                 }
                 let limit = self.browse.home_visible.max(12);
@@ -104,7 +111,7 @@ impl Desk {
                         ui,
                         crate::i18n::text("По категориям ваших отслеживаемых каналов"),
                     );
-                } else {
+                } else if kind == FeedKind::Home {
                     secondary(ui, crate::i18n::text("Общая подборка Twitch"));
                 }
                 ui.add_space(5.);
@@ -181,7 +188,7 @@ impl Desk {
                     ),
                     (
                         kind,
-                        if kind == FeedKind::Related {
+                        if kind != FeedKind::Home {
                             crate::i18n::text("Рекомендуемые каналы")
                         } else {
                             crate::i18n::text("Подборка Twitch")

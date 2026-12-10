@@ -934,6 +934,7 @@ impl Desk {
             return;
         }
         self.web_profile = profile;
+        self.browse.reset_recommendations();
         let clip = self.clip_view.take().map(|(clip, _)| clip);
         self.drops = drops::Drops::default();
         self.live_chat.take();

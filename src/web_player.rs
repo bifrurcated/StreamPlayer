@@ -1,7 +1,7 @@
 //! The player and its callbacks live on the Win32 window's STA thread.
 mod account;
 mod controller;
-pub(crate) use account::AccountView;
+pub(crate) use account::{AccountView, RecommendationView};
 pub(crate) use controller::{check_profile, create_environment};
 
 use crate::services::AccountProfile;
