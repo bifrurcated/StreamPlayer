@@ -36,13 +36,19 @@ impl Purpose {
             Self::Viewer(page) => Some(page.as_str()),
             Self::Telegram(url) => Some(url.as_str()),
             Self::TelegramReader(reader) => Some(reader.page.url()),
-            Self::Recommendations => Some(recommendations::DIRECTORY),
+            Self::Recommendations => Some(recommendations::TWITCH_HOME),
         }
     }
 
     fn allows(&self, uri: &str) -> bool {
         if matches!(self, Self::Recommendations) {
-            return uri == recommendations::DIRECTORY;
+            return Url::parse(uri).is_ok_and(|url| {
+                is_web_link(&url)
+                    && url.scheme() == "https"
+                    && url.port().is_none()
+                    && url.host_str() == Some("www.twitch.tv")
+                    && url.path() == "/"
+            });
         }
         if let Self::TelegramReader(reader) = self {
             return uri == reader.page.url();
@@ -340,6 +346,10 @@ impl AccountView {
         self.controller.replace(Some(ctrl));
         self.resize()?;
         configure_view(&view)?;
+        #[cfg(test)]
+        if matches!(self.purpose, Purpose::Recommendations) {
+            recommendations::tests::attach_fixture(&view)?;
+        }
         let mut token = 0;
         let owner = Rc::downgrade(self);
         let navigation = NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -517,14 +527,15 @@ impl AccountView {
         if let Some(ctrl) = self.controller.borrow().as_ref() {
             if matches!(self.purpose, Purpose::Recommendations) {
                 unsafe {
-                    ctrl.SetIsVisible(false)?;
-                    // Use the desktop sidebar markup even inside the hidden parent.
+                    // Keep the document active for Twitch's lazy-loaded shelves.
+                    // The WebView is clipped outside its parent and cannot cover the UI.
                     ctrl.SetBounds(RECT {
-                        left: 0,
+                        left: -1920,
                         top: 0,
-                        right: 1600,
-                        bottom: 900,
+                        right: 0,
+                        bottom: 1080,
                     })?;
+                    ctrl.SetIsVisible(true)?;
                     if let Ok(view) = ctrl.CoreWebView2()?.cast::<ICoreWebView2_8>() {
                         view.SetIsMuted(true)?;
                     }

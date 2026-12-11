@@ -243,23 +243,43 @@ fn account_and_player_share_only_the_selected_profile() {
 
 #[test]
 #[ignore = "requires Twitch, WebView2 and an isolated guest profile"]
-fn hidden_directory_reads_ordered_twitch_recommendations() {
+fn hidden_home_reads_live_twitch_recommendations() {
     use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     let hwnd = isolated_window();
     let mut feed = RecommendationView::new(hwnd as isize, None).unwrap();
-    let mut cards = None;
+    let mut result = None;
     pump_until(|| {
-        cards = feed.poll(Instant::now());
-        cards.is_some()
+        result = feed.poll(Instant::now()).filter(|(_, done)| *done);
+        result.is_some()
     });
-    let cards = cards.unwrap();
-    assert!(cards.len() >= 2, "Twitch recommendations did not load");
-    assert!(cards.iter().all(|card| card.live && !card.login.is_empty()));
-    assert!(cards.iter().any(|card| !card.game.is_empty()));
+    let (snapshot, _) = result.unwrap();
+    if snapshot.shelf.is_empty() || snapshot.featured.is_none() {
+        let details = Rc::new(RefCell::new(None));
+        let out = details.clone();
+        feed.inspect_layout(move |json| {
+            out.replace(Some(json));
+        })
+        .unwrap();
+        pump_until(|| details.borrow().is_some());
+        eprintln!("Twitch page layout: {}", details.take().unwrap());
+    }
+    assert!(!snapshot.sidebar.is_empty(), "Twitch sidebar did not load");
+    assert!(!snapshot.shelf.is_empty(), "Twitch home shelf did not load");
+    assert!(snapshot.featured.is_some(), "Twitch carousel did not load");
     eprintln!(
-        "Twitch sidebar order: {:?}",
-        cards.iter().map(|card| &card.login).collect::<Vec<_>>()
+        "Twitch sidebar: {:?}; home: {:?}; featured: {:?}",
+        snapshot
+            .sidebar
+            .iter()
+            .map(|card| &card.login)
+            .collect::<Vec<_>>(),
+        snapshot
+            .shelf
+            .iter()
+            .map(|card| &card.login)
+            .collect::<Vec<_>>(),
+        snapshot.featured.map(|card| card.login)
     );
     drop(feed);
     unsafe { DestroyWindow(hwnd) };

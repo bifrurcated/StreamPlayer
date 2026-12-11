@@ -75,23 +75,38 @@ impl Desk {
                         self.open_card(&card);
                     }
                 }
+                if !crate::OFFICIAL_ONLY
+                    && self.state.login.is_some()
+                    && (self.web_profile.is_none() || self.browse.web_guest)
+                    && ui.link(crate::i18n::text("Войти в Twitch")).clicked()
+                {
+                    self.sign_in_for(Page::Home);
+                }
+                if let Some(card) = self
+                    .browse
+                    .web_featured
+                    .as_ref()
+                    .filter(|_| ui.available_width() >= 540.)
+                {
+                    ui.add_space(16.);
+                    if featured(ui, &mut self.art, card) {
+                        self.open_card(&card.clone());
+                        return;
+                    }
+                }
                 ui.add_space(16.);
                 ui.label(
                     RichText::new(crate::i18n::text("Рекомендуемые каналы"))
                         .size(20.)
                         .strong(),
                 );
-                if self
-                    .browse
-                    .list(FeedKind::WebRecommendations)
-                    .items
-                    .is_empty()
+                if self.browse.list(FeedKind::WebHome).items.is_empty()
                     && self.browse.list(FeedKind::Related).error.is_some()
                 {
                     self.home_feed_status(ui, FeedKind::Related, "");
                 }
                 let limit = self.browse.home_visible.max(12);
-                let (kind, cards) = self.browse.recommendations(limit + 1);
+                let (kind, cards) = self.browse.home_recommendations(limit + 1);
                 let has_hidden = cards.len() > limit;
                 let cards = &cards[..cards.len().min(limit)];
                 if cards.is_empty() {
@@ -116,7 +131,10 @@ impl Desk {
                 }
                 ui.add_space(5.);
                 let mut open = None;
-                let tiles = if ui.available_width() >= 540. {
+                let tiles = if self.browse.web_featured.is_none()
+                    && kind != FeedKind::WebHome
+                    && ui.available_width() >= 540.
+                {
                     if featured(ui, &mut self.art, cards[0]) {
                         open = Some(cards[0].clone());
                     }

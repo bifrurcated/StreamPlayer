@@ -8,6 +8,7 @@ use crate::web_player::RecommendationView;
 pub(super) enum FeedKind {
     Home,
     WebRecommendations,
+    WebHome,
     Related,
     Following,
     Search,
@@ -66,6 +67,7 @@ impl<T: Default> Cards<T> {
 pub(super) const SIDEBAR_PAGE_SIZE: usize = 5;
 const FOLLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const RECOMMENDATION_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const RECOMMENDATION_RETRY_INTERVAL: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 pub(super) struct Browse {
@@ -73,6 +75,9 @@ pub(super) struct Browse {
     sidebar_recommended: usize,
     home: Cards,
     web_recommendations: Cards,
+    web_home: Cards,
+    pub web_featured: Option<ChannelCard>,
+    pub web_guest: bool,
     recommendation_view: Option<RecommendationView>,
     next_recommendations: Option<Instant>,
     related: Cards,
@@ -148,6 +153,20 @@ impl Browse {
                 self.web_recommendations.items.iter().take(limit).collect(),
             );
         }
+        self.fallback_recommendations(limit)
+    }
+
+    pub fn home_recommendations(&self, limit: usize) -> (FeedKind, Vec<&ChannelCard>) {
+        if !self.web_home.items.is_empty() {
+            return (
+                FeedKind::WebHome,
+                self.web_home.items.iter().take(limit).collect(),
+            );
+        }
+        self.fallback_recommendations(limit)
+    }
+
+    fn fallback_recommendations(&self, limit: usize) -> (FeedKind, Vec<&ChannelCard>) {
         let followed: std::collections::HashSet<_> = self
             .following
             .items
@@ -173,6 +192,7 @@ impl Browse {
         match kind {
             FeedKind::Home => &self.home,
             FeedKind::WebRecommendations => &self.web_recommendations,
+            FeedKind::WebHome => &self.web_home,
             FeedKind::Related => &self.related,
             FeedKind::Following => &self.following,
             FeedKind::Search => &self.search,
@@ -184,6 +204,7 @@ impl Browse {
         match kind {
             FeedKind::Home => &mut self.home,
             FeedKind::WebRecommendations => &mut self.web_recommendations,
+            FeedKind::WebHome => &mut self.web_home,
             FeedKind::Related => &mut self.related,
             FeedKind::Following => &mut self.following,
             FeedKind::Search => &mut self.search,
@@ -213,6 +234,9 @@ impl Browse {
     pub fn reset_recommendations(&mut self) {
         self.recommendation_view = None;
         self.web_recommendations = Cards::default();
+        self.web_home = Cards::default();
+        self.web_featured = None;
+        self.web_guest = false;
         self.next_recommendations = None;
     }
     pub fn finish(&mut self, kind: FeedKind, token: u64, result: Reply<CardPage>) {
@@ -292,7 +316,7 @@ fn search_term(input: &str) -> String {
 
 impl Desk {
     pub(super) fn fetch_cards(&mut self, kind: FeedKind, more: bool) {
-        if kind == FeedKind::WebRecommendations {
+        if matches!(kind, FeedKind::WebRecommendations | FeedKind::WebHome) {
             self.request_web_recommendations();
             return;
         }
@@ -329,7 +353,7 @@ impl Desk {
         self.job(move |s| {
             let page = match kind {
                 FeedKind::Home => s.featured(cursor.as_deref()),
-                FeedKind::WebRecommendations => {
+                FeedKind::WebRecommendations | FeedKind::WebHome => {
                     unreachable!("Website recommendations use WebView2")
                 }
                 FeedKind::Related => {
@@ -503,21 +527,54 @@ impl Desk {
         }
         let now = Instant::now();
         if let Some(view) = browse.recommendation_view.as_mut() {
-            if let Some(items) = view.poll(now) {
-                browse.recommendation_view = None;
-                browse.web_recommendations = Cards {
-                    items,
-                    loaded: true,
-                    ..Default::default()
-                };
-                browse.next_recommendations = Some(now + RECOMMENDATION_REFRESH_INTERVAL);
+            if let Some((snapshot, finished)) = view.poll(now) {
+                let complete = !snapshot.sidebar.is_empty()
+                    && !snapshot.shelf.is_empty()
+                    && snapshot.featured.is_some();
+                let has_cards = !snapshot.sidebar.is_empty()
+                    || !snapshot.shelf.is_empty()
+                    || snapshot.featured.is_some();
+                if snapshot.guest && self.web_profile.is_some() {
+                    browse.reset_recommendations();
+                    browse.web_guest = true;
+                } else {
+                    if !snapshot.sidebar.is_empty() {
+                        browse.web_recommendations = Cards {
+                            items: snapshot.sidebar,
+                            loaded: true,
+                            ..Default::default()
+                        };
+                    }
+                    if !snapshot.shelf.is_empty() {
+                        browse.web_home = Cards {
+                            items: snapshot.shelf,
+                            loaded: true,
+                            ..Default::default()
+                        };
+                    }
+                    if snapshot.featured.is_some() {
+                        browse.web_featured = snapshot.featured;
+                    }
+                    if has_cards {
+                        browse.web_guest = false;
+                    }
+                }
+                if finished {
+                    browse.recommendation_view = None;
+                    browse.next_recommendations = Some(
+                        now + if complete {
+                            RECOMMENDATION_REFRESH_INTERVAL
+                        } else {
+                            RECOMMENDATION_RETRY_INTERVAL
+                        },
+                    );
+                }
             }
         } else if browse.next_recommendations.is_none_or(|next| next <= now) {
             match RecommendationView::new(self.auth_window.handle(), self.web_profile) {
                 Ok(view) => browse.recommendation_view = Some(view),
                 Err(_) => {
-                    browse.web_recommendations.items.clear();
-                    browse.next_recommendations = Some(now + RECOMMENDATION_REFRESH_INTERVAL);
+                    browse.next_recommendations = Some(now + RECOMMENDATION_RETRY_INTERVAL);
                 }
             }
         }
@@ -785,11 +842,18 @@ mod tests {
             ["similar"]
         );
         browse.web_recommendations.items = vec![channel("site1", true), channel("site2", true)];
+        browse.web_home.items = vec![channel("main1", true), channel("main2", true)];
         let (kind, cards) = browse.recommendations(5);
         assert!(kind == FeedKind::WebRecommendations);
         assert_eq!(
             cards.iter().map(|c| c.login.as_str()).collect::<Vec<_>>(),
             ["site1", "site2"]
+        );
+        let (kind, cards) = browse.home_recommendations(5);
+        assert!(kind == FeedKind::WebHome);
+        assert_eq!(
+            cards.iter().map(|c| c.login.as_str()).collect::<Vec<_>>(),
+            ["main1", "main2"]
         );
         browse.reset_recommendations();
         browse.related.items.retain(|c| c.login == "followed");
