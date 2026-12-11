@@ -11,6 +11,10 @@ on:
         description: 'Optional MSIX version, for example 1.4.30.0'
         type: string
         required: false
+      sign_portable:
+        description: 'Sign the portable EXE with Azure Artifact Signing'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -37,16 +41,116 @@ jobs:
         run: cargo build --target x86_64-pc-windows-msvc --release --locked
       - name: Test
         run: cargo test --target x86_64-pc-windows-msvc --release --locked
-      - name: Package portable release
+      - name: Transfer the tested EXE
         if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stream-player-unsigned-exe
+          path: target/x86_64-pc-windows-msvc/release/stream-player.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-portable:
+    if: github.event_name == 'workflow_dispatch' && inputs.sign_portable
+    needs: build-and-test
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $required = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE'
+          )
+          $missing = $required | Where-Object {
+            [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_))
+          }
+          if ($missing) {
+            throw "Missing settings in the windows-signing environment: $($missing -join ', ')"
+          }
+      - name: Download the tested EXE
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stream-player-unsigned-exe
+          path: release-bin
+      - name: Log in to Azure with OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign stream-player.exe
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/release-bin/stream-player.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify signature and timestamp
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath release-bin/stream-player.exe
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+            throw "Expected a valid Authenticode signature and timestamp. $($signature.StatusMessage)"
+          }
+          Write-Host "Verified publisher: $($signature.SignerCertificate.Subject)"
+      - name: Transfer the signed EXE
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stream-player-signed-exe
+          path: release-bin/stream-player.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  package-release:
+    if: >-
+      ${{
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      needs.build-and-test.result == 'success' &&
+      (needs.sign-portable.result == 'success' ||
+       (!inputs.sign_portable && needs.sign-portable.result == 'skipped'))
+      }}
+    needs: [build-and-test, sign-portable]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Download the release EXE
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.sign_portable && 'stream-player-signed-exe' || 'stream-player-unsigned-exe' }}
+          path: release-bin
+      - name: Package portable release
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $runtime = Join-Path $env:RUNNER_TEMP 'stream-player-runtime'
           ./packaging/fetch-runtime.ps1 -Destination $runtime
-          ./packaging/package.ps1 -Target x86_64-pc-windows-msvc -ExecutablePath target/x86_64-pc-windows-msvc/release/stream-player.exe -HlsRuntimeDirectory $runtime
+          ./packaging/package.ps1 -Target x86_64-pc-windows-msvc -ExecutablePath release-bin/stream-player.exe -HlsRuntimeDirectory $runtime
       - name: Package Microsoft Store release
-        if: github.event_name == 'workflow_dispatch' && inputs.store_version != ''
+        if: inputs.store_version != ''
         shell: pwsh
         env:
           STORE_VERSION: ${{ inputs.store_version }}
@@ -57,10 +161,9 @@ jobs:
           $zip = Get-Item dist/StreamPlayer-*-windows-x64.zip
           ./packaging/store/package.ps1 -PortableZip $zip.FullName -IdentityName $env:STORE_NAME -Publisher $env:STORE_PUBLISHER -PublisherDisplayName $env:STORE_PUBLISHER_DISPLAY -StoreVersion $env:STORE_VERSION
       - name: Save release packages
-        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: stream-player-windows-x64
+          name: ${{ inputs.sign_portable && 'stream-player-windows-x64' || 'stream-player-windows-x64-unsigned' }}
           path: |
             dist/*.zip
             dist/*.msix

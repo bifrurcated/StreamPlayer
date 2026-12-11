@@ -6,8 +6,23 @@
 
 1. После выбора адреса GitHub выполните `.\.github\set-workflow-badge.ps1 -Repository владелец/репозиторий`, подставив свой адрес в формате `owner/repo`. Обе версии README получат ссылку на статус workflow.
 2. В исходный коммит включите исходники, `Cargo.lock`, `.github`, `packaging`, `docs`, `AGENTS.md` и `LICENSE`. Каталоги сборки и локальные ключи исключены через `.gitignore`.
-3. После отправки исходников дождитесь **Actions → Windows**. Для получения ZIP выберите **Run workflow** на нужном теге или ветке и оставьте поле версии MSIX пустым. Сценарий собирает приложение, запускает тесты и прикладывает ZIP к запуску.
-4. В GitHub Releases выберите тег соответствующего коммита и прикрепите внутренний файл `StreamPlayer-<версия>-windows-x64.zip` из скачанного артефакта. Для локальной сборки используйте [инструкции по упаковке](build.md#портативный-zip).
+3. После отправки исходников дождитесь **Actions → Windows**. Для публичного ZIP выберите **Run workflow** на ветке `master`, оставьте поле версии MSIX пустым и включите `sign_portable`. Сценарий собирает приложение, запускает тесты, подписывает EXE и проверяет Authenticode и метку времени перед упаковкой.
+4. В GitHub Releases выберите тег соответствующего коммита и прикрепите внутренний файл `StreamPlayer-<версия>-windows-x64.zip` из артефакта `stream-player-windows-x64`. Для тестовой сборки без подписи отключите `sign_portable`. Такой ZIP попадает в артефакт `stream-player-windows-x64-unsigned`. Для локальной сборки используйте [инструкции по упаковке](build.md#портативный-zip).
+
+### Подпись портативной версии
+
+1. В Azure создайте ресурс **Artifact Signing**, пройдите проверку издателя и создайте профиль сертификата **Public Trust**. Возьмите региональный endpoint из ресурса. [Настройка Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)
+2. В Microsoft Entra зарегистрируйте приложение для GitHub Actions. На профиле сертификата выдайте его service principal роль **Artifact Signing Certificate Profile Signer**. Добавьте federated credential для издателя токенов `https://token.actions.githubusercontent.com`, аудитории `api://AzureADTokenExchange` и субъекта `repo:bifrurcated/StreamPlayer:environment:windows-signing`. При переносе репозитория укажите его фактического владельца и имя. [Вход через OIDC](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect) · [Роли Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/tutorial-assign-roles)
+3. В **Settings → Environments → windows-signing** добавьте секреты и переменные из таблицы. В **Deployment branches and tags** разрешите ветку `master`. GitHub Actions получает временный токен Azure через OIDC.
+
+| Тип | Название | Значение |
+| --- | --- | --- |
+| Secret | `AZURE_CLIENT_ID` | Application (client) ID приложения Entra |
+| Secret | `AZURE_TENANT_ID` | Directory (tenant) ID |
+| Secret | `AZURE_SUBSCRIPTION_ID` | ID подписки с ресурсом Artifact Signing |
+| Variable | `ARTIFACT_SIGNING_ENDPOINT` | Endpoint региона, например `https://eus.codesigning.azure.net/` |
+| Variable | `ARTIFACT_SIGNING_ACCOUNT` | Имя ресурса Artifact Signing |
+| Variable | `ARTIFACT_SIGNING_PROFILE` | Имя профиля сертификата Public Trust |
 
 ## Microsoft Store
 
