@@ -103,13 +103,12 @@ fn category_choices(
             }
             ui.separator();
             let mut list = egui::ScrollArea::vertical()
-                .id_salt("clip-category-list")
                 .max_height((screen.y - 184.).clamp(42., 350.))
                 .auto_shrink([false, false]);
             if search.changed() {
                 list = list.vertical_scroll_offset(0.);
             }
-            list.show(ui, |ui| {
+            list.show_with_keys(ui, "clip-category-list", ScrollKeys::Overlay, |ui| {
                 for game in &picker.options.items {
                     let active = picker.selected.as_ref().is_some_and(|g| g.id == game.id);
                     if category_row(ui, art, &game.name, &game.image, active).clicked() {

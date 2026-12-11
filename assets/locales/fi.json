@@ -21,6 +21,8 @@
   "При использовании прокси для публичной ленты Telegram оператор прокси видит ваш IP-адрес и имена запрошенных серверов. Telegram получает IP-адрес прокси.": "Kun käytät välityspalvelinta Telegramin julkisten julkaisujen katseluun, sen ylläpitäjä näkee IP-osoitteesi ja pyydettyjen palvelimien nimet. Telegram saa välityspalvelimen IP-osoitteen.",
   "Telegram": "Telegram",
   "Telegram Web": "Telegram Web",
+  "Найти посты": "Hae julkaisuja",
+  "Посты не найдены.": "Julkaisuja ei löytynyt.",
   "Публичная история недоступна. Откройте Telegram Web.": "Julkinen viestihistoria ei ole saatavilla. Avaa Telegram Web.",
   "Страница Telegram недоступна (код {0})": "Telegram-sivu ei ole käytettävissä (koodi {0})",
   "При открытии вкладки Telegram сервис получает ваш IP-адрес и имя канала или группы. Если вы войдёте в Telegram Web, сеанс сохранится в отдельном профиле на устройстве.": "Kun avaat Telegram-välilehden, palvelu saa IP-osoitteesi ja kanavan tai ryhmän nimen. Jos kirjaudut Telegram Webiin, istunto tallennetaan laitteellesi erilliseen profiiliin.",

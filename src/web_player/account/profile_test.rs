@@ -431,6 +431,79 @@ fn evaluate(view: &ICoreWebView2, js: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires public Telegram, WebView2 and a fresh test LOCALAPPDATA"]
+fn telegram_search_pages_results_and_returns_to_history() {
+    let hwnd = telegram_window();
+    let channel =
+        TelegramChannel::from_link(&Url::parse("https://t.me/korya_mc").unwrap()).unwrap();
+    let done = Rc::new(RefCell::new(None));
+    let out = done.clone();
+    let reader = AccountView::open_telegram_reader(
+        hwnd as isize,
+        &channel,
+        0,
+        Default::default(),
+        move |r| {
+            out.replace(Some(r));
+        },
+    )
+    .unwrap();
+    pump_until(|| done.borrow().is_some());
+    done.take().unwrap().unwrap();
+    let view = unsafe {
+        reader
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+    };
+    let script = |js| evaluate(&view, js);
+    let wait_for = |js| {
+        pump_until(|| {
+            reader.update_reader().unwrap();
+            script(js) == "true"
+        });
+    };
+    wait_for("Boolean(document.querySelector('#posts article'))");
+    let original = script("document.querySelector('#posts article').dataset.post");
+    script(
+        r#"document.querySelector('#post-query').value = 'новый';
+        document.querySelector('#post-search').requestSubmit(); true"#,
+    );
+    wait_for("Boolean(document.querySelector('#search-posts article') && !document.querySelector('#search-more').hidden)");
+    let count = script("document.querySelectorAll('#search-posts article').length")
+        .parse::<usize>()
+        .unwrap();
+    script("document.querySelector('#search-more').click(); true");
+    let added = format!("document.querySelectorAll('#search-posts article').length > {count}");
+    pump_until(|| {
+        reader.update_reader().unwrap();
+        evaluate(&view, &added) == "true"
+    });
+    script(
+        r#"document.querySelector('#post-query').value = 'streamplayer_no_match_439628abc';
+        document.querySelector('#post-search').requestSubmit(); true"#,
+    );
+    wait_for("document.querySelector('#search-status').textContent === cfg.noResults");
+    script("document.querySelector('#search-clear').click(); true");
+    assert_eq!(
+        script("document.querySelector('#search-results').hidden"),
+        "true"
+    );
+    assert_eq!(
+        script("document.querySelector('#posts article').dataset.post"),
+        original
+    );
+    drop(view);
+    drop(reader);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+}
+
+#[test]
 #[ignore = "requires public Tor access, WebView2 and a fresh test LOCALAPPDATA"]
 fn telegram_web_sign_in_through_bundled_proxy() {
     use crate::telegram::web_proxy::{Status, WebProxy};

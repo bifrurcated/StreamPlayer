@@ -158,6 +158,8 @@ impl TelegramChannel {
             "lang": crate::i18n::active().code,
             "more": text("Показать ещё"), "retry": text("Повторить"),
             "loading": text("Загружаем…"), "picture": text("Изображение"),
+            "search": text("Найти посты"), "clearSearch": text("Очистить поиск"),
+            "noResults": text("Посты не найдены."),
             "unavailable": text("Публичная история недоступна. Откройте Telegram Web."),
             "failed": crate::i18n::format("Не удалось загрузить {0}", &["Telegram".to_owned()]),
         })

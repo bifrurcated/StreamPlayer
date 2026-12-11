@@ -360,6 +360,15 @@ impl AccountView {
                 }
                 let uri = CoTaskMemPWSTR::from(uri).to_string();
                 if let Purpose::TelegramReader(reader) = &host.purpose {
+                    if let Some(params) =
+                        uri.strip_prefix("https://telegram-reader.invalid/search?")
+                    {
+                        unsafe {
+                            args.SetCancel(true)?;
+                        }
+                        reader.request_search(params);
+                        return Ok(());
+                    }
                     if let Some(cursor) = uri
                         .strip_prefix("https://telegram-reader.invalid/history/")
                         .and_then(|s| s.parse::<u32>().ok())

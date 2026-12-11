@@ -4,9 +4,8 @@ use crate::app::{browse::Browse, interface::navigation::channel_row};
 impl Desk {
     pub(super) fn home_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
-            .id_salt("home-feeds")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_with_keys(ui, "home-feeds", ScrollKeys::Page, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(crate::i18n::text("Главная"))
@@ -84,8 +83,7 @@ impl Desk {
                 }
                 if let Some(card) = self
                     .browse
-                    .web_featured
-                    .as_ref()
+                    .featured_recommendation()
                     .filter(|_| ui.available_width() >= 540.)
                 {
                     ui.add_space(16.);
@@ -131,7 +129,7 @@ impl Desk {
                 }
                 ui.add_space(5.);
                 let mut open = None;
-                let tiles = if self.browse.web_featured.is_none()
+                let tiles = if self.browse.featured_recommendation().is_none()
                     && kind != FeedKind::WebHome
                     && ui.available_width() >= 540.
                 {
@@ -182,9 +180,8 @@ impl Desk {
     ) {
         ui.add_space(8.);
         egui::ScrollArea::vertical()
-            .id_salt("sidebar-channels")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_with_keys(ui, "sidebar-channels", ScrollKeys::Pane, |ui| {
                 let mut opened = None;
                 let mut load = Vec::new();
                 let mut expand = Vec::new();

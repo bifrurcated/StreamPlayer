@@ -3,6 +3,7 @@ use crate::services::discovery::{
     CardPage, CategoryCard, CategoryPage, ChannelCard, DirectoryPage,
 };
 use crate::web_player::RecommendationView;
+use std::collections::HashSet;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum FeedKind {
@@ -70,6 +71,7 @@ const SIDEBAR_RECOMMENDED_EXPANDED: usize = 10;
 const FOLLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const RECOMMENDATION_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const RECOMMENDATION_RETRY_INTERVAL: Duration = Duration::from_secs(45);
+const RECOMMENDATION_STATUS_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Browse {
@@ -78,10 +80,13 @@ pub(super) struct Browse {
     home: Cards,
     web_recommendations: Cards,
     web_home: Cards,
-    pub web_featured: Option<ChannelCard>,
+    web_featured: Option<ChannelCard>,
     pub web_guest: bool,
     recommendation_view: Option<RecommendationView>,
     next_recommendations: Option<Instant>,
+    next_recommendation_status: Option<Instant>,
+    recommendation_status_request: Option<u64>,
+    offline_recommendations: HashSet<String>,
     related: Cards,
     following: Cards,
     pub next_follow_refresh: Option<Instant>,
@@ -162,23 +167,40 @@ impl Browse {
     }
 
     pub fn recommendations(&self, limit: usize) -> (FeedKind, Vec<&ChannelCard>) {
-        if !self.web_recommendations.items.is_empty() {
-            return (
-                FeedKind::WebRecommendations,
-                self.web_recommendations.items.iter().take(limit).collect(),
-            );
-        }
-        self.fallback_recommendations(limit)
+        self.preferred_recommendations(FeedKind::WebRecommendations, limit)
     }
 
     pub fn home_recommendations(&self, limit: usize) -> (FeedKind, Vec<&ChannelCard>) {
-        if !self.web_home.items.is_empty() {
-            return (
-                FeedKind::WebHome,
-                self.web_home.items.iter().take(limit).collect(),
-            );
+        self.preferred_recommendations(FeedKind::WebHome, limit)
+    }
+
+    pub fn featured_recommendation(&self) -> Option<&ChannelCard> {
+        self.web_featured
+            .as_ref()
+            .filter(|card| self.recommendation_is_live(card))
+    }
+
+    fn recommendation_is_live(&self, card: &ChannelCard) -> bool {
+        card.live && !self.offline_recommendations.contains(&card.login)
+    }
+
+    fn preferred_recommendations(
+        &self,
+        kind: FeedKind,
+        limit: usize,
+    ) -> (FeedKind, Vec<&ChannelCard>) {
+        let cards: Vec<_> = self
+            .list(kind)
+            .items
+            .iter()
+            .filter(|card| self.recommendation_is_live(card))
+            .take(limit)
+            .collect();
+        if cards.is_empty() {
+            self.fallback_recommendations(limit)
+        } else {
+            (kind, cards)
         }
-        self.fallback_recommendations(limit)
     }
 
     fn fallback_recommendations(&self, limit: usize) -> (FeedKind, Vec<&ChannelCard>) {
@@ -193,7 +215,7 @@ impl Browse {
                 .list(kind)
                 .items
                 .iter()
-                .filter(|c| c.live && !followed.contains(c.login.as_str()))
+                .filter(|c| self.recommendation_is_live(c) && !followed.contains(c.login.as_str()))
                 .take(limit)
                 .collect();
             if !cards.is_empty() {
@@ -229,6 +251,9 @@ impl Browse {
     }
     pub fn invalidate_account(&mut self) {
         self.reset_recommendations();
+        self.recommendation_status_request = None;
+        self.next_recommendation_status = None;
+        self.offline_recommendations.clear();
         self.following = Cards::default();
         self.next_follow_refresh = None;
         self.follow_read_count = 0;
@@ -294,6 +319,21 @@ impl Browse {
             list.loaded = true;
         }
         self.next_follow_refresh = Some(Instant::now() + FOLLOW_REFRESH_INTERVAL);
+    }
+
+    pub(super) fn finish_recommendation_status(
+        &mut self,
+        token: u64,
+        result: Reply<HashSet<String>>,
+    ) {
+        if self.recommendation_status_request != Some(token) {
+            return;
+        }
+        self.recommendation_status_request = None;
+        self.next_recommendation_status = Some(Instant::now() + RECOMMENDATION_STATUS_INTERVAL);
+        if let Ok(offline) = result {
+            self.offline_recommendations = offline;
+        }
     }
     fn category_list(&mut self, feed: CategoryFeed) -> &mut Cards<CategoryCard> {
         match feed {
@@ -525,6 +565,41 @@ impl Desk {
 
     pub(super) fn request_web_recommendations(&mut self) {
         self.browse.next_recommendations = None;
+        self.browse.next_recommendation_status = None;
+    }
+
+    fn poll_recommendation_status(&mut self) {
+        let browse = &mut self.browse;
+        if browse.recommendation_status_request.is_some()
+            || browse
+                .next_recommendation_status
+                .is_some_and(|next| next > Instant::now())
+        {
+            return;
+        }
+        let mut logins: Vec<_> = [
+            FeedKind::WebRecommendations,
+            FeedKind::WebHome,
+            FeedKind::Related,
+            FeedKind::Home,
+        ]
+        .into_iter()
+        .flat_map(|kind| &browse.list(kind).items)
+        .chain(browse.web_featured.iter())
+        .filter(|card| card.live && !card.login.is_empty())
+        .map(|card| card.login.clone())
+        .collect();
+        if logins.is_empty() {
+            return;
+        }
+        logins.sort_unstable();
+        logins.dedup();
+        browse.token += 1;
+        let token = browse.token;
+        browse.recommendation_status_request = Some(token);
+        self.job(move |services| {
+            Event::RecommendationStatus(token, reply(services.offline_recommendations(&logins)))
+        });
     }
 
     fn poll_web_recommendations(&mut self) {
@@ -598,6 +673,7 @@ impl Desk {
     pub(super) fn poll_browse(&mut self) {
         self.poll_web_recommendations();
         if !self.fullscreen && !self.window.is_minimized() {
+            self.poll_recommendation_status();
             let follows = self.services.can_read_follows();
             if follows && !self.browse.following.loaded && !self.browse.following.loading {
                 self.fetch_cards(FeedKind::Following, false);
@@ -887,6 +963,40 @@ mod tests {
         );
         assert!(browse.related.items.is_empty() && browse.home_follows(5).is_empty());
         assert_eq!(browse.recommendations(5).1[0].login, "global");
+    }
+
+    #[test]
+    fn confirmed_offline_channels_disappear_from_cached_recommendations() {
+        let live = |login: &str| ChannelCard {
+            login: login.into(),
+            live: true,
+            ..Default::default()
+        };
+        let mut browse = Browse::default();
+        browse.web_recommendations.items = vec![live("on"), live("ended"), live("next")];
+        browse.web_home.items = vec![live("ended")];
+        browse.web_featured = Some(live("ended"));
+        browse.related.items = vec![live("ended"), live("backup")];
+        browse.recommendation_status_request = Some(1);
+        browse.finish_recommendation_status(1, Ok(HashSet::from(["ended".into()])));
+        assert_eq!(
+            browse
+                .recommendations(2)
+                .1
+                .iter()
+                .map(|card| card.login.as_str())
+                .collect::<Vec<_>>(),
+            ["on", "next"]
+        );
+        assert_eq!(browse.home_recommendations(1).1[0].login, "backup");
+        assert!(browse.featured_recommendation().is_none());
+
+        browse.recommendation_status_request = Some(2);
+        browse.finish_recommendation_status(2, Err("timeout".into()));
+        assert!(browse.featured_recommendation().is_none());
+        browse.recommendation_status_request = Some(3);
+        browse.finish_recommendation_status(3, Ok(HashSet::new()));
+        assert_eq!(browse.featured_recommendation().unwrap().login, "ended");
     }
     #[test]
     fn hints_reject_old_responses_and_following_is_cleared_on_account_change() {

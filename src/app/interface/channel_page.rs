@@ -420,9 +420,12 @@ impl Desk {
                         &mut self.telegram_relay,
                     );
                 }
-                egui::ScrollArea::vertical()
-                    .id_salt("guest-channel-about")
-                    .show(ui, |ui| self.channel_about(ui, None));
+                egui::ScrollArea::vertical().show_with_keys(
+                    ui,
+                    "guest-channel-about",
+                    ScrollKeys::Page,
+                    |ui| self.channel_about(ui, None),
+                );
                 return None;
             }
             if self.channel_login.is_empty() {
@@ -464,16 +467,19 @@ impl Desk {
         if self.channel_tab == ChannelTab::Chat {
             return Some(self.live_chat_panel(ui));
         }
-        egui::ScrollArea::vertical()
-            .id_salt(("channel-content", self.channel_tab as u8))
-            .show(ui, |ui| match self.channel_tab {
+        egui::ScrollArea::vertical().show_with_keys(
+            ui,
+            ("channel-content", self.channel_tab as u8),
+            ScrollKeys::Page,
+            |ui| match self.channel_tab {
                 ChannelTab::Home => self.channel_home(ui, &channel),
                 ChannelTab::About => self.channel_about(ui, Some(&channel)),
                 ChannelTab::Clips => self.channel_clips(ui, &channel),
                 ChannelTab::Videos => self.channel_videos(ui),
                 ChannelTab::Schedule => self.channel_schedule(ui, &channel),
                 ChannelTab::Chat | ChannelTab::Telegram => {}
-            });
+            },
+        );
         None
     }
 

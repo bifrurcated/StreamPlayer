@@ -1,7 +1,9 @@
 use super::{entries, CardPage, ChannelCard, Services};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reqwest::Method;
-use std::collections::BTreeMap;
+use serde_json::{json, Map};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 fn preferred_categories<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let mut counts = BTreeMap::new();
@@ -14,6 +16,62 @@ fn preferred_categories<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<&'a str> 
 }
 
 impl Services {
+    pub(crate) fn offline_recommendations(&self, logins: &[String]) -> Result<HashSet<String>> {
+        let mut offline = HashSet::new();
+        if self.use_helix() {
+            for chunk in logins.chunks(100) {
+                let mut params = vec![("first", "100")];
+                params.extend(chunk.iter().map(|login| ("user_login", login.as_str())));
+                let response = self.helix(Method::GET, "streams", &params, None)?;
+                let live = entries(&response["data"])?
+                    .iter()
+                    .map(|stream| stream["user_login"].as_str())
+                    .collect::<Option<HashSet<_>>>()
+                    .context(crate::i18n::text("Twitch вернул неполный список каналов"))?;
+                offline.extend(
+                    chunk
+                        .iter()
+                        .filter(|login| !live.contains(login.as_str()))
+                        .cloned(),
+                );
+            }
+        } else {
+            for chunk in logins.chunks(30) {
+                let mut query = "query RecommendationStatus(".to_owned();
+                let mut fields = String::new();
+                let mut variables = Map::new();
+                for (index, login) in chunk.iter().enumerate() {
+                    if index > 0 {
+                        query.push(',');
+                    }
+                    write!(query, "$login{index}:String!")?;
+                    write!(
+                        fields,
+                        " c{index}:user(login:$login{index}){{stream{{viewersCount}}}}"
+                    )?;
+                    variables.insert(format!("login{index}"), json!(login));
+                }
+                write!(query, ") {{{fields} }}")?;
+                let response = self.discovery_query(&query, variables.into())?;
+                for (index, login) in chunk.iter().enumerate() {
+                    let incomplete = || crate::i18n::text("Twitch вернул неполный список каналов");
+                    let channel = response["data"]
+                        .get(format!("c{index}"))
+                        .with_context(incomplete)?;
+                    let stream = if channel.is_null() {
+                        channel
+                    } else {
+                        channel.get("stream").with_context(incomplete)?
+                    };
+                    if stream.is_null() {
+                        offline.insert(login.clone());
+                    }
+                }
+            }
+        }
+        Ok(offline)
+    }
+
     pub(crate) fn related_streams(
         &self,
         followed: &[ChannelCard],

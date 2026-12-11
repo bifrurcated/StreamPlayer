@@ -21,6 +21,8 @@
   "При использовании прокси для публичной ленты Telegram оператор прокси видит ваш IP-адрес и имена запрошенных серверов. Telegram получает IP-адрес прокси.": "Når du bruker en proxy for offentlige Telegram-innlegg, ser proxyoperatøren IP-adressen din og navnene på serverne du kontakter. Telegram mottar proxyens IP-adresse.",
   "Telegram": "Telegram",
   "Telegram Web": "Telegram Web",
+  "Найти посты": "Søk etter innlegg",
+  "Посты не найдены.": "Ingen innlegg funnet.",
   "Публичная история недоступна. Откройте Telegram Web.": "Den offentlige historikken er utilgjengelig. Åpne Telegram Web.",
   "Страница Telegram недоступна (код {0})": "Telegram-siden er utilgjengelig (kode {0})",
   "При открытии вкладки Telegram сервис получает ваш IP-адрес и имя канала или группы. Если вы войдёте в Telegram Web, сеанс сохранится в отдельном профиле на устройстве.": "Når du åpner Telegram-fanen, mottar tjenesten IP-adressen din og navnet på kanalen eller gruppen. Hvis du logger på Telegram Web, lagres økten i en egen profil på enheten.",

@@ -115,6 +115,7 @@ enum Event {
     Replay(u64, Reply<crate::services::ReplayPage>),
     SeekStoryboard(u64, Option<crate::services::Storyboard>),
     FollowRefresh(u64, Reply<crate::services::discovery::CardPage>),
+    RecommendationStatus(u64, Reply<std::collections::HashSet<String>>),
     Browse(
         browse::FeedKind,
         u64,
@@ -974,6 +975,9 @@ impl Desk {
             }
             Event::Browse(kind, token, result) => self.browse.finish(kind, token, result),
             Event::FollowRefresh(token, result) => self.browse.finish_follow_refresh(token, result),
+            Event::RecommendationStatus(token, result) => {
+                self.browse.finish_recommendation_status(token, result)
+            }
             Event::SharedStreams(token, result) => self.finish_shared_streams(token, result),
             Event::Categories(feed, token, result) => {
                 self.browse.finish_categories(feed, token, result)

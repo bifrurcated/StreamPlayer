@@ -2,6 +2,7 @@ mod channel_about;
 mod channel_page;
 mod chat_layout;
 mod directory;
+mod keyboard_scroll;
 mod language;
 mod mini_player;
 mod navigation;
@@ -12,6 +13,7 @@ mod watch_details;
 use super::icons::{icon_button, icon_control, Icon};
 use super::*;
 use egui::{Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2};
+use keyboard_scroll::{ScrollAreaKeys, ScrollKeys};
 pub(super) use language::LanguagePicker;
 pub(super) use player_settings::PlayerSettings;
 
@@ -637,6 +639,10 @@ fn arrow_steps(ctx: &egui::Context, forward: egui::Key, backward: egui::Key) -> 
     if !watch_keyboard_available(ctx) {
         return 0;
     }
+    consume_arrow_steps(ctx, forward, backward)
+}
+
+fn consume_arrow_steps(ctx: &egui::Context, forward: egui::Key, backward: egui::Key) -> i64 {
     ctx.input_mut(|input| {
         if !input.focused || input.modifiers != egui::Modifiers::NONE {
             return 0;
@@ -2024,7 +2030,7 @@ impl Desk {
         }
         if reset_scroll || !self.can_scroll_watch_with_arrows() {
             self.watch_arrow_scroll = WatchArrowScroll::default();
-        } else {
+        } else if !keyboard_scroll::hovered_pane(ui.ctx()) {
             self.watch_arrow_scroll.add_steps(arrow_steps(
                 ui.ctx(),
                 egui::Key::ArrowDown,
@@ -2218,25 +2224,29 @@ impl Desk {
         }
         ui.spacing_mut().scroll.floating = false;
         egui::ScrollArea::vertical()
-            .id_salt(("replay-chat", self.state.media_epoch))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .animated(false)
             .stick_to_bottom(true)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for msg in messages {
-                    ui.push_id(&msg.id, |ui| {
-                        chat_message(
-                            ui,
-                            msg,
-                            &self.state.badges,
-                            &self.state.emotes,
-                            &mut self.art,
-                            self.prefs.community_emotes,
-                        );
-                    });
-                }
-            });
+            .show_with_keys(
+                ui,
+                ("replay-chat", self.state.media_epoch),
+                ScrollKeys::Pane,
+                |ui| {
+                    for msg in messages {
+                        ui.push_id(&msg.id, |ui| {
+                            chat_message(
+                                ui,
+                                msg,
+                                &self.state.badges,
+                                &self.state.emotes,
+                                &mut self.art,
+                                self.prefs.community_emotes,
+                            );
+                        });
+                    }
+                },
+            );
     }
     pub(super) fn save_chat_width(&mut self, width: Option<f32>) {
         if let Some(width) = width.filter(|w| *w != self.prefs.chat_width) {
@@ -2416,9 +2426,8 @@ impl eframe::App for Desk {
                 Page::Settings => {
                     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                     egui::ScrollArea::vertical()
-                        .id_salt("application-settings")
                         .auto_shrink([false; 2])
-                        .show(ui, |ui| {
+                        .show_with_keys(ui, "application-settings", ScrollKeys::Page, |ui| {
                             ui.set_max_width(ui.available_width().min(680.));
                             ui.add_space(4.);
                             self.playback_settings(ui);
@@ -2479,6 +2488,7 @@ impl eframe::App for Desk {
             account = None;
             self.login_dialog(ctx);
         }
+        keyboard_scroll::finish_frame(ctx, login_open);
         let account_visible = account.is_some();
         let popup = (!login_open).then_some(self.browse.popup_rect).flatten();
         let native_overlays = [popup, mini.as_ref().map(|mini| mini.bounds)];

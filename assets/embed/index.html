@@ -34,8 +34,9 @@
     #seven-picker { box-sizing:border-box; position:absolute; inset:auto 7px calc(100% + 5px); z-index:1;
       max-height:min(460px,66cqh); display:flex; flex-direction:column; overflow:hidden;
       background:#1f1f23; border:1px solid #47474d; border-radius:10px; box-shadow:0 8px 28px #000a; }
+    #seven-picker:has(#seven-filters:not([hidden])) { height:min(460px,66cqh); }
     #seven-picker[hidden], #seven-filters[hidden], #seven-more[hidden] { display:none; }
-    .emote-picker-header { display:flex; justify-content:space-between; align-items:center; padding:10px 12px; gap:6px; }
+    .emote-picker-header { display:flex; flex:none; justify-content:space-between; align-items:center; padding:10px 12px; gap:6px; }
     .emote-picker-header h2 { margin:0; font-size:14px; }
     #seven-toggle { display:inline-flex; align-items:center; gap:7px; background:#3d2861; }
     .emote-mark { flex:none; position:relative; width:16px; height:16px; box-sizing:border-box;
@@ -56,7 +57,7 @@
       background:#fff; border-radius:50%; }
     #community-emotes[aria-checked=true] span { background:#9147ff; }
     #community-emotes[aria-checked=true] span::before { left:16px; }
-    #seven-filters { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:0 12px 10px; }
+    #seven-filters { display:flex; flex:none; flex-wrap:wrap; align-items:center; gap:7px; padding:0 12px 10px; }
     .emote-query { position:relative; flex:1 1 158px; min-width:0; color:#adadb8; }
     .emote-query::before, .emote-query::after { content:""; position:absolute; pointer-events:none; }
     .emote-query::before { top:10px; left:10px; width:8px; height:8px; border:1.5px solid currentColor; border-radius:50%; }
@@ -66,7 +67,7 @@
     #seven-search::placeholder { color:#adadb8; opacity:1; }
     #chat #seven-search:focus { border-color:#bf94ff; outline:1px solid #bf94ff; outline-offset:0; }
     #emote-provider { min-width:0; max-width:45%; background:#303036; color:inherit; border:0; border-radius:5px; padding:6px; font:inherit; }
-    #seven-scroll { min-height:0; overflow:auto; padding:0 12px 10px; scrollbar-color:#62626b transparent; }
+    #seven-scroll { flex:1; min-height:0; overflow:auto; padding:0 12px 10px; scrollbar-color:#62626b transparent; }
     #seven-status:empty { display:none; }
     #seven-status { display:block; margin:8px 0; color:#adadb8; font-size:12px; }
     .emote-section + .emote-section { margin-top:10px; }

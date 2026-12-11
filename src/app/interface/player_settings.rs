@@ -150,18 +150,22 @@ impl Desk {
         // Reserve space for the scrollbar so it cannot cover the active option.
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::vertical()
-            .id_salt(("player-settings-tab", panel.tab as u8))
             .max_height(ui.available_height().max(0.))
             .auto_shrink([false; 2])
-            .show(&mut ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(2, 6))
-                    .show(ui, |ui| match panel.tab {
-                        Tab::Quality => self.quality_options(ui),
-                        Tab::Sound => self.sound_options(ui),
-                        Tab::Video => self.video_options(ui),
-                    });
-            });
+            .show_with_keys(
+                &mut ui,
+                ("player-settings-tab", panel.tab as u8),
+                ScrollKeys::Overlay,
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(2, 6))
+                        .show(ui, |ui| match panel.tab {
+                            Tab::Quality => self.quality_options(ui),
+                            Tab::Sound => self.sound_options(ui),
+                            Tab::Video => self.video_options(ui),
+                        });
+                },
+            );
     }
 
     fn quality_options(&mut self, ui: &mut egui::Ui) {

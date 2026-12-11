@@ -21,6 +21,8 @@
   "При использовании прокси для публичной ленты Telegram оператор прокси видит ваш IP-адрес и имена запрошенных серверов. Telegram получает IP-адрес прокси.": "Ha proxyt használsz a nyilvános Telegram-bejegyzésekhez, a proxy üzemeltetője látja az IP-címedet és az elért kiszolgálók nevét. A Telegram a proxy IP-címét kapja meg.",
   "Telegram": "Telegram",
   "Telegram Web": "Telegram Web",
+  "Найти посты": "Bejegyzések keresése",
+  "Посты не найдены.": "Nincsenek találatok.",
   "Публичная история недоступна. Откройте Telegram Web.": "A nyilvános előzmények nem érhetők el. Nyisd meg a Telegram Webet.",
   "Страница Telegram недоступна (код {0})": "A Telegram oldal nem érhető el (kód {0})",
   "При открытии вкладки Telegram сервис получает ваш IP-адрес и имя канала или группы. Если вы войдёте в Telegram Web, сеанс сохранится в отдельном профиле на устройстве.": "A Telegram lap megnyitásakor a szolgáltatás megkapja az IP-címedet és a csatorna vagy a csoport nevét. Ha bejelentkezel a Telegram Webre, a munkamenet külön profilba kerül az eszközödön.",

@@ -215,6 +215,46 @@ fn fetch(
     }
 }
 
+fn search_feed(
+    channel: &TelegramChannel,
+    query: &str,
+    cursor: u32,
+    proxy: impl Fn() -> Result<String>,
+) -> Result<Value> {
+    let mut url = channel.page(false);
+    url.query_pairs_mut().append_pair("q", query);
+    if cursor != 0 {
+        url.query_pairs_mut()
+            .append_pair("before", &cursor.to_string());
+    }
+    let load = |proxy: Option<String>| -> Result<Value> {
+        let mut http = Client::builder()
+            .user_agent(concat!("StreamPlayer/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
+            .connect_timeout(Duration::from_secs(5));
+        let provider = if let Some(proxy) = proxy {
+            http = http.no_proxy().proxy(reqwest::Proxy::all(proxy)?);
+            Provider::Tor
+        } else {
+            Provider::Telegram
+        };
+        let mut page = provider.page(&http.build()?, &url)?;
+        let document = page["document"].as_str().unwrap_or_default();
+        let empty =
+            document.contains("tgme_channel_history") && document.contains("tme_no_messages_found");
+        ensure!(
+            document.contains("name=\"q\"")
+                && (empty || has_posts(&page, channel.username(), cursor)),
+            "Telegram did not return search results"
+        );
+        page["empty"] = empty.into();
+        Ok(page)
+    };
+    // Search terms go to the public Telegram endpoint through the direct or Tor route.
+    load(None).or_else(|direct| proxy().map_or(Err(direct), |address| load(Some(address))))
+}
+
 fn load_page(
     cache: &PageCache,
     channel: &str,
@@ -264,6 +304,11 @@ fn load_page(
     emit(page, true);
 }
 
+enum PageRequest {
+    History(u32),
+    Search { id: u32, cursor: u32 },
+}
+
 pub(crate) struct Reader {
     pub page: crate::embed_page::EmbedPage,
     pub start_cursor: u32,
@@ -273,8 +318,9 @@ pub(crate) struct Reader {
     ctx: eframe::egui::Context,
     preferred: Cell<Provider>,
     pending: RefCell<HashSet<u32>>,
-    tx: mpsc::Sender<(u32, Value, bool)>,
-    rx: mpsc::Receiver<(u32, Value, bool)>,
+    search_pending: Cell<bool>,
+    tx: mpsc::Sender<(PageRequest, Value, bool)>,
+    rx: mpsc::Receiver<(PageRequest, Value, bool)>,
 }
 
 impl Reader {
@@ -294,6 +340,7 @@ impl Reader {
             ctx,
             preferred: Cell::new(Provider::Telegram),
             pending: Default::default(),
+            search_pending: Cell::new(false),
             tx,
             rx,
         })
@@ -329,7 +376,7 @@ impl Reader {
                     })
                 },
                 |page, done| {
-                    if tx.send((cursor, page, done)).is_ok() {
+                    if tx.send((PageRequest::History(cursor), page, done)).is_ok() {
                         ctx.request_repaint();
                     }
                 },
@@ -337,8 +384,54 @@ impl Reader {
         });
     }
 
+    pub fn request_search(&self, params: &str) {
+        let mut query = None;
+        let mut id = None;
+        let mut cursor = None;
+        for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
+            match key.as_ref() {
+                "q" => query = Some(value.trim().chars().take(120).collect::<String>()),
+                "id" => id = value.parse::<u32>().ok(),
+                "before" => cursor = value.parse::<u32>().ok(),
+                _ => (),
+            }
+        }
+        let (Some(query), Some(id), Some(cursor)) = (query, id, cursor) else {
+            return;
+        };
+        if query.is_empty() || self.search_pending.replace(true) {
+            return;
+        }
+        let channel = self.channel.clone();
+        let ctx = self.ctx.clone();
+        let tx = self.tx.clone();
+        let transport = std::sync::Arc::downgrade(&self.transport);
+        std::thread::spawn(move || {
+            let page = search_feed(&channel, &query, cursor, || {
+                super::web_proxy::WebProxy::for_feed(&transport, &ctx)
+            })
+            .unwrap_or_else(|_| json!({"error":""}));
+            if tx
+                .send((PageRequest::Search { id, cursor }, page, true))
+                .is_ok()
+            {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn take_page(&self) -> Option<Value> {
-        let (cursor, mut page, done) = self.rx.try_recv().ok()?;
+        let (request, mut page, done) = self.rx.try_recv().ok()?;
+        let cursor = match request {
+            PageRequest::History(cursor) => cursor,
+            PageRequest::Search { id, cursor } => {
+                self.search_pending.set(false);
+                page["search"] = id.into();
+                page["cursor"] = cursor.into();
+                self.ctx.request_repaint();
+                return Some(page);
+            }
+        };
         if done {
             self.pending.borrow_mut().remove(&cursor);
         }

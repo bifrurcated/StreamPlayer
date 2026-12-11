@@ -263,9 +263,8 @@ impl Desk {
         let guest = self.state.login.is_none();
         let mut connect = false;
         let opened = egui::ScrollArea::vertical()
-            .id_salt("category-directory")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_with_keys(ui, "category-directory", ScrollKeys::Page, |ui| {
                 let feed = &self.browse.top_categories;
                 let total = feed.items.len();
                 let visible = if guest {
@@ -345,20 +344,20 @@ impl Desk {
         let mut opened = None;
         let mut category = None;
         let mut connect = false;
+        let salt = (
+            "directory",
+            &heading,
+            (kind == FeedKind::Search).then(|| self.browse.query.clone()),
+            kind == FeedKind::Search && self.browse.show_categories,
+            self.browse
+                .category
+                .as_ref()
+                .filter(|_| kind == FeedKind::Category)
+                .map(|g| g.id.clone()),
+        );
         egui::ScrollArea::vertical()
-            .id_salt((
-                "directory",
-                &heading,
-                (kind == FeedKind::Search).then_some(self.browse.query.as_str()),
-                kind == FeedKind::Search && self.browse.show_categories,
-                self.browse
-                    .category
-                    .as_ref()
-                    .filter(|_| kind == FeedKind::Category)
-                    .map(|g| &g.id),
-            ))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_with_keys(ui, salt, ScrollKeys::Page, |ui| {
                 if kind == FeedKind::Category {
                     let origin = self.browse.category_origin;
                     let back = crate::i18n::text(match origin {

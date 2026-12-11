@@ -21,6 +21,8 @@
   "При использовании прокси для публичной ленты Telegram оператор прокси видит ваш IP-адрес и имена запрошенных серверов. Telegram получает IP-адрес прокси.": "Khi bạn dùng proxy để xem bài đăng công khai trên Telegram, nhà vận hành proxy thấy địa chỉ IP của bạn và tên các máy chủ được yêu cầu. Telegram nhận địa chỉ IP của proxy.",
   "Telegram": "Telegram",
   "Telegram Web": "Telegram Web",
+  "Найти посты": "Tìm bài viết",
+  "Посты не найдены.": "Không tìm thấy bài viết.",
   "Публичная история недоступна. Откройте Telegram Web.": "Không xem được lịch sử công khai. Hãy mở Telegram Web.",
   "Страница Telegram недоступна (код {0})": "Trang Telegram không khả dụng (mã {0})",
   "При открытии вкладки Telegram сервис получает ваш IP-адрес и имя канала или группы. Если вы войдёте в Telegram Web, сеанс сохранится в отдельном профиле на устройстве.": "Khi bạn mở thẻ Telegram, dịch vụ nhận được địa chỉ IP của bạn và tên kênh hoặc nhóm. Nếu bạn đăng nhập vào Telegram Web, phiên đăng nhập sẽ được lưu trong một hồ sơ riêng trên thiết bị.",

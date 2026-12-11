@@ -122,6 +122,7 @@
 
   communitySwitch.onclick = () => {
     setCommunity(!communityEnabled);
+    if (communityEnabled) search.focus({preventScroll:true});
     emit("community-emotes", {enabled: communityEnabled});
   };
 
@@ -286,7 +287,7 @@
     toggle.setAttribute("aria-expanded", "true");
     search.value = "";
     setFrequent(false);
-    (communityEnabled ? search : communitySwitch).focus();
+    (communityEnabled ? search : communitySwitch).focus({preventScroll:true});
   };
   grid.onclick = event => {
     const {code, url} = event.target.closest("button.emote-tile")?.dataset || {};
@@ -467,11 +468,13 @@
     clearInterval(chatTimer);
     clearTimeout(chatRetryTimer);
     chatRetryTimer = undefined;
-    if (current?.dataset.channel !== channel) retries = 0;
+    if (current?.dataset.channel !== channel) {
+      retries = 0;
+      closePicker();
+    }
     enhanced = false;
     pendingUse = undefined;
     showNotice("");
-    closePicker();
     if (catalog?.channel !== selection?.channel) {
       catalog = undefined;
       activeEmoteUrls.clear();

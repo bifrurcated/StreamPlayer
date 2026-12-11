@@ -145,11 +145,10 @@ impl Desk {
                 }
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_salt("language-list")
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .max_height((ctx.screen_rect().height() * 0.5).min(370.))
-                    .show(ui, |ui| {
+                    .show_with_keys(ui, "language-list", ScrollKeys::Overlay, |ui| {
                         if matches.is_empty() {
                             secondary(ui, i18n::text("Языки не найдены"));
                         }

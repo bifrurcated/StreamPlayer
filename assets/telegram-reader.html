@@ -10,6 +10,12 @@ header {display:flex;align-items:center;flex-wrap:wrap;gap:8px;color:#c0cfcc;fon
 header small {margin-inline-start:auto}
 button {font:inherit;border:1px solid #50625d;border-radius:8px;background:#2c3936;color:inherit;padding:6px 12px;cursor:pointer}
 button:focus-visible {outline:2px solid #91daca}
+#post-search {position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:6px;padding:6px 0 9px;background:#171d20}
+#post-query {flex:1 1 130px;min-width:0;font:inherit;color:inherit;background:#263033;border:1px solid #50625d;border-radius:8px;padding:6px 10px}
+#post-query:focus {outline:2px solid #91daca;outline-offset:-2px}
+#search-status {color:#c0cfcc;min-height:0}
+#search-status:empty {display:none}
+#search-more {margin-block:12px}
 .day {width:fit-content;margin:16px auto 10px;padding:3px 13px;border-radius:18px;background:#344540;color:#e4eee8;font-size:.8rem;font-weight:600}
 article {background:#263033;border-radius:15px;margin:7px 0;overflow:hidden;overflow-wrap:anywhere}
 .author {padding:8px 13px 5px;color:#9edbc5;font-size:.9rem;font-weight:650}
@@ -37,8 +43,20 @@ article pre {overflow-x:auto;white-space:pre-wrap}
 .meta {display:inline-flex;gap:8px;align-items:center;margin-inline-start:auto;white-space:nowrap}
 .views::before {content:"";display:inline-block;width:10px;height:7px;margin-inline-end:4px;border:1px solid currentColor;border-radius:75% 20%;transform:rotate(35deg);background:radial-gradient(circle,currentColor 18%,transparent 24%)}
 </style></head><body>
+<form id="post-search" role="search">
+  <input id="post-query" type="search" maxlength="120" autocomplete="off">
+  <button id="search-submit" type="submit"></button>
+  <button id="search-clear" type="button" hidden></button>
+</form>
+<div id="history">
 <header><button hidden id="older"></button><span role="status" id="status"></span><small id="source"></small></header>
 <main id="posts"></main>
+</div>
+<section id="search-results" hidden>
+  <p id="search-status" role="status"></p>
+  <div id="search-posts"></div>
+  <button id="search-more" type="button" hidden></button>
+</section>
 <script>
 "use strict";
 const cfg = __READER_SETTINGS__;
@@ -46,6 +64,23 @@ document.documentElement.lang = cfg.lang;
 const list = document.getElementById("posts");
 const button = document.getElementById("older");
 const status = document.getElementById("status");
+const searchForm = document.getElementById("post-search");
+const searchInput = document.getElementById("post-query");
+const searchSubmit = document.getElementById("search-submit");
+const searchClear = document.getElementById("search-clear");
+const historyPanel = document.getElementById("history");
+const searchPanel = document.getElementById("search-results");
+const searchStatus = document.getElementById("search-status");
+const searchPosts = document.getElementById("search-posts");
+const searchMore = document.getElementById("search-more");
+searchInput.placeholder = cfg.search;
+searchInput.setAttribute("aria-label",cfg.search);
+searchSubmit.textContent = cfg.search;
+searchClear.textContent = cfg.clearSearch;
+let searchState;
+let searching = false;
+let searchId = 0;
+let historyPosition;
 const articles = new Map();
 const pages = new Map();
 const rootCursor = cfg.startCursor || 0;
@@ -239,14 +274,107 @@ function placePosts(posts) {
     ptr = ptr.nextElementSibling;
     unused.remove();
   }
+  if (searchState) return;
   if (!visible || (atBottom && posts.some(p => p.id === ids.at(-1)))) window.scrollTo(0,document.body.scrollHeight);
   else {
     const anchor = articles.get(Number(visible.dataset.post.split("/")[1]));
     if (anchor) window.scrollBy(0,anchor.getBoundingClientRect().top-top);
   }
 }
+function parsePage(data,cursor) {
+  let nodes, next;
+  if (typeof data.document === "string") {
+    const root = fragment(data.document);
+    nodes = Array.from(root.querySelectorAll(".tgme_widget_message_bubble"));
+    next = Number(root.querySelector(".js-messages_more[data-before]")?.dataset.before);
+  } else {
+    nodes = (data.posts || []).filter(p => typeof p === "string").map(fragment);
+    next = Number(data.before);
+  }
+  return {
+    posts:nodes.map(node => readPost(node,cursor)).filter(Boolean),
+    next:Number.isInteger(next) && next > 0 && next <= 0xffffffff && (!cursor || next < cursor) ? next : 0,
+  };
+}
+function clearSearch() {
+  searchInput.value = "";
+  if (!searchState) return;
+  searchState = undefined;
+  searchClear.hidden = true;
+  searchPanel.hidden = true;
+  searchPosts.replaceChildren();
+  historyPanel.hidden = false;
+  const anchor = articles.get(historyPosition.id);
+  if (anchor) window.scrollBy(0,anchor.getBoundingClientRect().top-historyPosition.top);
+  else window.scrollTo(0,historyPosition.scroll);
+  lastTop = scrollY;
+  searchInput.focus({preventScroll:true});
+}
+function requestSearch() {
+  if (searching || !searchState) return;
+  searching = true;
+  searchSubmit.disabled = true;
+  searchMore.disabled = true;
+  searchStatus.textContent = cfg.loading;
+  const params = new URLSearchParams({q:searchState.query,id:String(searchState.id),before:String(searchState.cursor)});
+  location.assign("https://telegram-reader.invalid/search?" + params);
+}
+function renderSearch(data) {
+  searching = false;
+  searchSubmit.disabled = false;
+  searchMore.disabled = false;
+  if (data.search !== searchState?.id) return;
+  const {posts,next} = "error" in data || data.empty ? {posts:[],next:0} : parsePage(data,data.cursor);
+  if ("error" in data || (!data.empty && !posts.length)) {
+    searchStatus.textContent = cfg.failed;
+    searchMore.textContent = cfg.retry;
+    searchMore.hidden = false;
+    return;
+  }
+  for (const {id,article} of posts.sort((a,b) => b.id-a.id)) {
+    if (searchState.seen.has(id)) continue;
+    searchState.seen.add(id);
+    const day = article.dataset.day;
+    if (day && day !== searchState.day) {
+      searchPosts.append(element("div","day",day));
+      searchState.day = day;
+    }
+    searchPosts.append(article);
+  }
+  searchState.cursor = next;
+  searchStatus.textContent = searchState.seen.size ? "" : cfg.noResults;
+  searchMore.textContent = cfg.more;
+  searchMore.hidden = !next;
+}
+searchForm.onsubmit = event => {
+  event.preventDefault();
+  if (searching) return;
+  const query = searchInput.value.trim();
+  if (!query) { clearSearch(); return; }
+  if (!searchState) {
+    const anchor = [...list.querySelectorAll("article")].find(post => post.getBoundingClientRect().bottom > searchForm.offsetHeight);
+    historyPosition = {id:Number(anchor?.dataset.post.split("/")[1]),top:anchor?.getBoundingClientRect().top,scroll:scrollY};
+  }
+  searchState = {id:++searchId,query,cursor:0,seen:new Set(),day:""};
+  searchClear.hidden = false;
+  historyPanel.hidden = true;
+  searchPanel.hidden = false;
+  searchMore.hidden = true;
+  searchPosts.replaceChildren();
+  window.scrollTo(0,0);
+  requestSearch();
+};
+searchClear.onclick = clearSearch;
+searchMore.onclick = requestSearch;
+searchInput.oninput = () => { if (searchState && !searchInput.value.trim()) clearSearch(); };
+searchForm.onkeydown = event => {
+  if (event.key === "Escape" && searchState) {
+    event.preventDefault();
+    clearSearch();
+  }
+};
 function loadPage() {
-  if (busy || (started && !before)) return;
+  if (searchState || busy || (started && !before)) return;
   busy = true;
   pendingCursor = before;
   button.disabled = true;
@@ -254,23 +382,15 @@ function loadPage() {
   location.assign("https://telegram-reader.invalid/history/" + before);
 }
 window.renderTelegramPage = data => {
+  if (data.search !== undefined) { renderSearch(data); return; }
   if (data.keep) return;
   const cursor = Number(data.cursor || 0);
   const requested = cursor === pendingCursor;
   try {
     if ("error" in data) throw new Error(data.error);
-    let nodes, next;
-    if (typeof data.document === "string") {
-      const root = fragment(data.document);
-      nodes = Array.from(root.querySelectorAll(".tgme_widget_message_bubble"));
-      next = Number(root.querySelector(".js-messages_more[data-before]")?.dataset.before);
-    } else {
-      nodes = (data.posts || []).filter(p => typeof p === "string").map(fragment);
-      next = Number(data.before);
-    }
-    const posts = nodes.map(node => readPost(node,cursor)).filter(Boolean);
+    const {posts,next} = parsePage(data,cursor);
     if (!posts.length) throw new Error("");
-    pages.set(cursor,{ids:posts.map(p => p.id),next:Number.isSafeInteger(next) && next > 0 && (!cursor || next < cursor) ? next : 0});
+    pages.set(cursor,{ids:posts.map(p => p.id),next});
     // Follow the current pagination links, including when a refreshed first page has a new boundary.
     const active = new Set();
     const connected = new Set([rootCursor]);
