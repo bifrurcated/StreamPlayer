@@ -13,6 +13,7 @@ pub(crate) struct WebsiteRecommendations {
     pub shelf: Vec<ChannelCard>,
     pub featured: Option<ChannelCard>,
     pub guest: bool,
+    expanding: bool,
 }
 
 pub(crate) struct RecommendationView {
@@ -62,6 +63,7 @@ impl RecommendationView {
                 self.latest = WebsiteRecommendations::default();
             }
             self.latest.guest = snapshot.guest;
+            self.latest.expanding = snapshot.expanding;
             if !snapshot.sidebar.is_empty() {
                 updated |= self.latest.sidebar.is_empty();
                 self.latest.sidebar = snapshot.sidebar;
@@ -78,6 +80,7 @@ impl RecommendationView {
         if now >= self.deadline
             || self.ready.get() == Some(false)
             || ((!self.signed_in || !self.latest.guest)
+                && !self.latest.expanding
                 && !self.latest.sidebar.is_empty()
                 && !self.latest.shelf.is_empty()
                 && self.latest.featured.is_some())
@@ -151,6 +154,7 @@ struct WebsiteSnapshot {
     shelf: Vec<WebsiteCard>,
     featured: Option<WebsiteCard>,
     guest: bool,
+    expanding: bool,
 }
 
 impl WebsiteSnapshot {
@@ -160,6 +164,7 @@ impl WebsiteSnapshot {
             shelf: website_cards(self.shelf),
             featured: self.featured.and_then(WebsiteCard::into_card),
             guest: self.guest,
+            expanding: self.expanding,
         }
     }
 }
@@ -290,7 +295,12 @@ pub(super) mod tests {
     #[ignore = "requires WebView2 and an isolated guest profile"]
     fn hidden_home_extracts_sidebar_shelf_and_carousel_independently() {
         let html = r#"<nav class="side-nav">
-                    <a data-a-id="followed-channel-0" href="/followed">Followed</a>
+                    <div class="side-nav-section">
+                        <a data-a-id="followed-channel-0" href="/followed">Followed</a>
+                        <button data-a-target="side-nav-show-more-button"
+                            onclick="this.insertAdjacentHTML('beforebegin', '<a data-a-id=recommended-channel-unrelated href=/unrelated>Unrelated</a>')">Show More</button>
+                    </div>
+                    <div class="side-nav-section">
                     <a data-a-id="recommended-channel-0" href="/zulu">
                         <p data-a-target="side-nav-title">Zulu</p>
                         <div class="side-nav-card__metadata"><p>Dota 2</p></div>
@@ -298,6 +308,9 @@ pub(super) mod tests {
                     </a>
                     <a data-test-selector="recommended-channel" href="/alpha">Alpha</a>
                     <a data-a-id="recommended-channel-2" href="https://example.org/beta">Beta</a>
+                    <button data-a-target="side-nav-show-more-button"
+                        onclick="setTimeout(() => this.insertAdjacentHTML('beforebegin', '<a data-a-id=recommended-channel-3 href=/delta>Delta</a>'), 50)">Show More</button>
+                    </div>
                     </nav>
                     <main>
                       <div data-a-target="front-page-carousel">
@@ -312,6 +325,9 @@ pub(super) mod tests {
                             <strong data-a-target="preview-card-title-link">Live now</strong>
                           </a><span data-a-target="video-preview-card-viewers-count">4,1 тыс. зрителей</span></article>
                           <article><a href="/gamma" data-a-target="preview-card-channel-link">Gamma</a></article>
+                          <button onclick="setTimeout(() => this.insertAdjacentHTML('beforebegin', '<article><a data-a-target=preview-card-channel-link href=/theta>Theta</a></article>'), 50)">
+                            <div data-a-target="tw-core-button-label-text"><p aria-label="Показать ещё">Показать ещё</p></div>
+                          </button>
                         </div>
                         <div><h2 id="more">More</h2>
                           <article><a href="/another" data-a-target="preview-card-channel-link">Another</a></article>
@@ -333,7 +349,7 @@ pub(super) mod tests {
                 .iter()
                 .map(|card| card.login.as_str())
                 .collect::<Vec<_>>(),
-            ["zulu", "alpha"]
+            ["zulu", "alpha", "delta"]
         );
         assert_eq!(snapshot.sidebar[0].game, "Dota 2");
         assert_eq!(snapshot.sidebar[0].viewers, Some(5318));
@@ -343,7 +359,7 @@ pub(super) mod tests {
                 .iter()
                 .map(|card| card.login.as_str())
                 .collect::<Vec<_>>(),
-            ["omega", "gamma"]
+            ["omega", "gamma", "theta"]
         );
         assert_eq!(snapshot.shelf[0].title, "Live now");
         assert_eq!(snapshot.shelf[0].viewers, Some(4100));

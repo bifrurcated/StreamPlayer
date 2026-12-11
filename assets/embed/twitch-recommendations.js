@@ -7,6 +7,13 @@
         ? link.pathname.slice(1)
         : null;
     const guest = Boolean(document.querySelector('[data-a-target="login-button"]'));
+    const expanded = (window.__streamPlayerExpandedRecommendations ??= new Set());
+    const showMore = (button, group) => {
+        if (!button || button.disabled || expanded.has(group)) return false;
+        expanded.add(group);
+        button.click();
+        return true;
+    };
     const viewers = value => {
         const match = value.trim().match(/^([\d\s.,]+)\s*(тыс\.|млн|[km]\b)?/i);
         if (!match) return null;
@@ -24,6 +31,11 @@
     let sideLinks = Array.from(sidebar?.querySelectorAll(
         'a[data-test-selector="recommended-channel"], a[data-a-id^="recommended-channel-"]',
     ) ?? []);
+    const recommendedSection = sideLinks[0]?.closest('.side-nav-section');
+    const sidebarExpanded = showMore(
+        recommendedSection?.querySelector('button[data-a-target="side-nav-show-more-button"]'),
+        'sidebar',
+    );
     if (!sideLinks.length && sidebar?.querySelector('[data-a-target="side-nav-header-collapsed"]')) {
         const groups = [...sidebar.querySelectorAll('.side-nav-section[role="group"]')];
         // On the home page the collapsed live recommendations follow the subscriptions.
@@ -41,11 +53,20 @@
         headings.unshift(liveHeading);
     }
     let shelf = [];
+    let shelfExpanded = false;
     for (const heading of headings) {
         let section = heading.parentElement;
         while (section && section !== main && section.querySelectorAll('h2[id]').length === 1) {
             const links = [...section.querySelectorAll(streamSelector)];
             if (links.length) {
+                if (heading === liveHeading) {
+                    const labels = section.querySelectorAll('[data-a-target="tw-core-button-label-text"] p[aria-label]');
+                    const more = [...labels].find(label =>
+                        !label.closest('article') &&
+                        /^(show more|показать ещ[её]|показать больше)$/i.test(label.getAttribute('aria-label').trim()),
+                    )?.closest('button');
+                    shelfExpanded = showMore(more, 'shelf');
+                }
                 shelf = links.slice(0, 30).flatMap(link => {
                     const login = channel(link);
                     if (!login) return [];
@@ -66,7 +87,6 @@
         }
         if (shelf.length) break;
     }
-
     const carousel = document.querySelector('[data-a-target="front-page-carousel"]');
     const featureName = carousel?.querySelector('[data-a-target="carousel-display-name"]');
     const featureLogin = channel(featureName?.closest('a[href]'));
@@ -96,5 +116,6 @@
         shelf,
         featured,
         guest,
+        expanding: sidebarExpanded || shelfExpanded,
     };
 })()

@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{browse::SIDEBAR_PAGE_SIZE, interface::navigation::channel_row};
+use crate::app::{browse::Browse, interface::navigation::channel_row};
 
 impl Desk {
     pub(super) fn home_page(&mut self, ui: &mut egui::Ui) {
@@ -193,7 +193,7 @@ impl Desk {
                     if expanded {
                         self.browse.sidebar_limit(group)
                     } else {
-                        SIDEBAR_PAGE_SIZE
+                        Browse::sidebar_default_limit(group)
                     }
                 };
                 let followed = self.browse.home_follows(limit(FeedKind::Following) + 1);
@@ -215,6 +215,7 @@ impl Desk {
                     ),
                 ] {
                     let limit = limit(group);
+                    let default_limit = Browse::sidebar_default_limit(group);
                     let has_hidden = cards.len() > limit;
                     let available = cards.len().min(limit);
                     let feed = self.browse.list(group);
@@ -263,7 +264,7 @@ impl Desk {
                                     .on_hover_text(error)
                                     .clicked()
                             } else if has_hidden || feed.cursor.is_some() {
-                                if limit == SIDEBAR_PAGE_SIZE {
+                                if limit == default_limit {
                                     ui.link(crate::i18n::text("Показать ещё")).clicked()
                                 } else {
                                     pagination_tail(ui, crate::i18n::text("Загружаем…"))
@@ -272,23 +273,26 @@ impl Desk {
                                 false
                             };
                             if more {
-                                if available >= limit || limit == SIDEBAR_PAGE_SIZE {
+                                if available >= limit || limit == default_limit {
                                     expand.push(group);
                                 }
                                 if !has_hidden {
                                     load.push((group, feed.cursor.is_some()));
                                 }
                             }
-                            if limit > SIDEBAR_PAGE_SIZE
-                                && ui
-                                    .link(crate::i18n::text("Скрыть"))
-                                    .on_hover_text(crate::i18n::text(
+                            if limit > default_limit {
+                                let hide = ui.link(crate::i18n::text("Скрыть"));
+                                let hide = if group == FeedKind::Following {
+                                    hide.on_hover_text(crate::i18n::text(
                                         "Показать первые пять каналов",
                                     ))
-                                    .clicked()
-                            {
-                                collapse = Some(group);
-                                heading.scroll_to_me(Some(Align::Min));
+                                } else {
+                                    hide
+                                };
+                                if hide.clicked() {
+                                    collapse = Some(group);
+                                    heading.scroll_to_me(Some(Align::Min));
+                                }
                             }
                         });
                     }
