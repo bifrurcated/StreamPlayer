@@ -65,6 +65,8 @@ impl<T: Default> Cards<T> {
 }
 
 const SIDEBAR_PAGE_SIZE: usize = 5;
+const SIDEBAR_RECOMMENDED_INITIAL: usize = 6;
+const SIDEBAR_RECOMMENDED_EXPANDED: usize = 10;
 const FOLLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const RECOMMENDATION_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const RECOMMENDATION_RETRY_INTERVAL: Duration = Duration::from_secs(45);
@@ -114,7 +116,7 @@ impl Browse {
         if group == FeedKind::Following {
             SIDEBAR_PAGE_SIZE
         } else {
-            10
+            SIDEBAR_RECOMMENDED_INITIAL
         }
     }
 
@@ -128,7 +130,12 @@ impl Browse {
     }
 
     pub fn expand_sidebar(&mut self, group: FeedKind) {
-        let next = self.sidebar_limit(group).saturating_add(SIDEBAR_PAGE_SIZE);
+        let limit = self.sidebar_limit(group);
+        let next = if group != FeedKind::Following && limit == SIDEBAR_RECOMMENDED_INITIAL {
+            SIDEBAR_RECOMMENDED_EXPANDED
+        } else {
+            limit.saturating_add(SIDEBAR_PAGE_SIZE)
+        };
         self.set_sidebar_limit(group, next);
     }
 
@@ -903,8 +910,10 @@ fn sidebar_groups_expand_and_collapse_independently() {
     assert_eq!(browse.sidebar_limit(FeedKind::Following), 5);
     browse.expand_sidebar(FeedKind::Following);
     assert_eq!(browse.sidebar_limit(FeedKind::Following), 10);
-    assert_eq!(browse.sidebar_limit(FeedKind::Related), 10);
-    browse.expand_sidebar(FeedKind::Home);
+    assert_eq!(browse.sidebar_limit(FeedKind::WebRecommendations), 6);
+    browse.expand_sidebar(FeedKind::WebRecommendations);
+    assert_eq!(browse.sidebar_limit(FeedKind::Home), 10);
+    browse.expand_sidebar(FeedKind::Related);
     assert_eq!(browse.sidebar_limit(FeedKind::Related), 15);
 
     browse.following.items.resize(10, ChannelCard::default());
@@ -918,8 +927,8 @@ fn sidebar_groups_expand_and_collapse_independently() {
     browse.expand_sidebar(FeedKind::Following);
     browse.collapse_sidebar(FeedKind::Related);
     assert_eq!(browse.sidebar_limit(FeedKind::Following), 10);
-    assert_eq!(browse.sidebar_limit(FeedKind::Home), 10);
+    assert_eq!(browse.sidebar_limit(FeedKind::Home), 6);
     browse.invalidate_account();
     assert_eq!(browse.sidebar_limit(FeedKind::Following), 5);
-    assert_eq!(browse.sidebar_limit(FeedKind::Home), 10);
+    assert_eq!(browse.sidebar_limit(FeedKind::Home), 6);
 }

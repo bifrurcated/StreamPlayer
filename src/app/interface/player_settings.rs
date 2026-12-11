@@ -396,6 +396,10 @@ impl Desk {
                 false,
                 crate::i18n::text("Стабильное воспроизведение"),
             );
+            ui.checkbox(
+                &mut settings.catch_up_live,
+                crate::i18n::text("Автоматически догонять эфир"),
+            );
         }
         if settings != self.prefs.hls {
             let result = self.apply_player_settings(settings);

@@ -162,6 +162,7 @@ impl Desk {
             upscale: crate::player::Upscale::Off,
             nvidia_vsr: false,
             deblock: 0,
+            catch_up_live: false,
             ..self.prefs.hls.clone()
         };
         let player: Rc<dyn Playback> = Rc::new(HlsPlayer::with_archive(

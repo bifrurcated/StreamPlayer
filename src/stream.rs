@@ -124,6 +124,14 @@ impl LiveDelivery {
             wait_at_start,
         })
     }
+
+    pub(crate) fn catch_up_floor(self) -> Option<f64> {
+        match self {
+            Self::LowLatency | Self::Stable => None,
+            Self::ProxyVideo => Some(9.),
+            _ => self.buffer().map(|buffer| buffer.pause_secs as f64 + 2.),
+        }
+    }
 }
 
 #[derive(Clone)]

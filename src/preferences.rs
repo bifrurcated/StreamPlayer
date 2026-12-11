@@ -115,6 +115,7 @@ pub struct HlsSettings {
     pub nvidia_vsr: bool,
     pub deblock: u8,
     pub low_latency: bool,
+    pub catch_up_live: bool,
     pub codec: Option<String>,
     pub proxy: Option<String>,
     pub proxy_for_source: bool,
@@ -130,6 +131,7 @@ impl Default for HlsSettings {
             nvidia_vsr: false,
             deblock: 0,
             low_latency: true,
+            catch_up_live: false,
             codec: None,
             proxy: option_env!("TWITCH_HLS_PROXY").and_then(|url| live_proxy(url).ok().flatten()),
             proxy_for_source: true,
@@ -427,6 +429,7 @@ mod tests {
                 nvidia_vsr: false,
                 deblock: 40,
                 low_latency: false,
+                catch_up_live: true,
                 codec: Some("AV1".into()),
                 proxy_for_source: true,
                 proxy: Some("http://127.0.0.1:8080".into()),
@@ -454,6 +457,7 @@ mod tests {
         assert_eq!(read.hls.codec.as_deref(), Some("AV1"));
         assert_eq!(read.hls.proxy.as_deref(), Some("http://127.0.0.1:8080"));
         assert!(!read.hls.low_latency);
+        assert!(read.hls.catch_up_live);
         assert!(read.hls.proxy_for_source);
         assert_eq!(read.hls.upscale, crate::player::Upscale::FullHd);
         assert_eq!(
@@ -467,6 +471,7 @@ mod tests {
             crate::player::UpscaleAlgorithm::Standard
         );
         assert!(previous.nvidia_vsr);
+        assert!(!previous.catch_up_live);
         assert_eq!(read.hls.deblock, 40);
         assert!(read.hls.compressor);
         assert_eq!(

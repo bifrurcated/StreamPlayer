@@ -549,6 +549,10 @@ impl Player {
         self.set(c"pause", if paused { "yes" } else { "no" })
     }
 
+    pub(crate) fn set_live_catch_up(&self, enabled: bool) -> Result<()> {
+        self.set(c"speed", if enabled { "1.06" } else { "1" })
+    }
+
     pub fn set_volume(&self, volume: f64) -> Result<()> {
         ensure!(
             volume.is_finite(),
@@ -603,6 +607,22 @@ impl Player {
             (self.api.get_property)(self.core, key.as_ptr(), 5, (&mut value as *mut f64).cast())
         };
         (status >= 0 && value.is_finite()).then_some(value)
+    }
+
+    pub(crate) fn ready_live_buffer(&self) -> Option<f64> {
+        let mut paused_for_cache = 0;
+        let status = unsafe {
+            (self.api.get_property)(
+                self.core,
+                c"paused-for-cache".as_ptr(),
+                3, // MPV_FORMAT_FLAG
+                (&mut paused_for_cache as *mut c_int).cast(),
+            )
+        };
+        if status < 0 || paused_for_cache != 0 {
+            return None;
+        }
+        self.number(c"demuxer-cache-duration")
     }
 
     #[cfg(test)]
@@ -966,6 +986,12 @@ mod tests {
                     PlayerEvent::Loaded => {}
                     PlayerEvent::Playing => {
                         if !played {
+                            if effects == VideoProcessing::default() {
+                                player.set_live_catch_up(true).unwrap();
+                                assert_eq!(player.number(c"speed"), Some(1.06));
+                                player.set_live_catch_up(false).unwrap();
+                                assert_eq!(player.number(c"speed"), Some(1.));
+                            }
                             for quality in RenderQuality::ALL {
                                 player.set_render_quality(quality).unwrap();
                             }

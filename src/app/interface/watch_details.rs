@@ -588,7 +588,7 @@ fn watch_identity(
     action
 }
 
-fn single_line_label(
+pub(super) fn single_line_label(
     ui: &egui::Ui,
     text: &str,
     font_size: f32,

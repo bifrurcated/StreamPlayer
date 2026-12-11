@@ -1,3 +1,4 @@
+mod live_catch_up;
 mod proxy;
 use crate::telegram::web_proxy::{Status as ProxyStatus, WebProxy};
 use crate::{
@@ -10,6 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use eframe::egui;
+use live_catch_up::LiveCatchUp;
 pub(crate) use proxy::ProxyChoice;
 use proxy::ProxyState;
 use std::{
@@ -110,6 +112,7 @@ struct NativeState {
     proxies: [ProxyState; 2],
     options: HlsSettings,
     live: Option<LiveSession>,
+    live_catch_up: LiveCatchUp,
     archive_live: bool,
     replay_start: Option<i64>,
     audio_only: bool,
@@ -190,6 +193,7 @@ impl NativeState {
         self.sync_pause()
     }
     fn feed(&mut self, feed: Feed, delivery: LiveDelivery) -> Result<()> {
+        self.reset_live_catch_up();
         let flag = feed.cancel_handle();
         self.ready_player()?.play_stream(
             Box::new(feed),
@@ -222,10 +226,17 @@ impl NativeState {
             .channel
             .clone()
             .context(crate::i18n::text("Плеер не подключён к эфиру"))?;
-        let delivery = live_delivery(&variant, self.options.low_latency, self.automatic_quality);
+        let delivery = self.selected_live_delivery(&variant);
         let (session, feed) =
             LiveSession::start_with_options(client, channel, variant, self.archive_live, delivery)?;
         self.install_live(session, feed, group)
+    }
+    fn selected_live_delivery(&self, variant: &Variant) -> LiveDelivery {
+        if self.audio_only {
+            LiveDelivery::LowLatency
+        } else {
+            live_delivery(variant, self.options.low_latency, self.automatic_quality)
+        }
     }
     fn install_live(&mut self, session: LiveSession, feed: Feed, group: String) -> Result<()> {
         self.feed(feed, session.delivery())?;
@@ -243,6 +254,7 @@ impl NativeState {
         self.state.paused = paused;
         self.state.playing = self.playback_started && !paused;
         if paused {
+            self.reset_live_catch_up();
             if let Some(live) = &self.live {
                 live.cancel_upgrade();
             }
@@ -251,10 +263,35 @@ impl NativeState {
         Ok(())
     }
 
+    fn reset_live_catch_up(&mut self) {
+        if let Some(player) = &self.player {
+            self.live_catch_up.update(player, None);
+        }
+    }
+
+    fn update_live_catch_up(&mut self) {
+        let floor = self
+            .live
+            .as_ref()
+            .filter(|_| {
+                self.options.catch_up_live
+                    && self.state.playing
+                    && !self.audio_only
+                    && self.replay_start.is_none()
+            })
+            .and_then(|live| live.delivery().catch_up_floor());
+        if let Some(player) = &self.player {
+            self.live_catch_up.update(player, floor);
+        }
+    }
+
     fn preferred_index(&self, found: &[Variant], previous: Option<&Variant>) -> usize {
         if self.audio_only {
             if let Some(index) = found.iter().position(|v| v.audio_only) {
                 return index;
+            }
+            if self.channel.is_some() {
+                return live_auto_quality(found, self.options.codec.as_deref(), None);
             }
         }
         if self.channel.is_some() && self.automatic_quality {
@@ -574,6 +611,7 @@ impl NativeState {
                 }
             }
         }
+        self.update_live_catch_up();
         Ok(())
     }
 }
@@ -604,6 +642,7 @@ impl HlsPlayer {
                 live_client: stream::live_client(options)?,
                 proxies: Default::default(),
                 live: None,
+                live_catch_up: LiveCatchUp::default(),
                 archive_live,
                 replay_start: None,
                 audio_only: false,
@@ -633,6 +672,7 @@ impl HlsPlayer {
     }
     fn open(&self, key: &str, live: bool, start: f64) -> Result<()> {
         let mut s = self.native.borrow_mut();
+        s.reset_live_catch_up();
         s.live.take();
         s.replay_start = None;
         s.video_quality = None;
@@ -763,7 +803,8 @@ impl Playback for HlsPlayer {
         }
         s.options = options.clone();
         if let Some(index) = next.filter(|i| {
-            current != Some(*i) || (s.channel.is_some() && old.low_latency != options.low_latency)
+            current != Some(*i)
+                || (s.channel.is_some() && !s.audio_only && old.low_latency != options.low_latency)
         }) {
             let start = s
                 .player
@@ -789,6 +830,9 @@ impl Playback for HlsPlayer {
                 // The same rendition on a new route needs a new session.
                 s.state.quality.clear();
             }
+        }
+        if !options.catch_up_live {
+            s.reset_live_catch_up();
         }
 
         Ok(())
@@ -922,7 +966,12 @@ impl Playback for HlsPlayer {
             .and_then(|key| s.variants.iter().find(|v| v.key() == key));
         if s.channel.is_some() && !s.variants.is_empty() {
             let next = s.preferred_index(&s.variants, wanted);
-            if Some(next) != current {
+            let delivery = s.selected_live_delivery(&s.variants[next]);
+            if Some(next) != current
+                || s.live
+                    .as_ref()
+                    .is_some_and(|live| live.delivery() != delivery)
+            {
                 if let Err(error) = s.load(next, 0.) {
                     s.audio_only = !enabled;
                     let _ = s.ready_player()?.set_audio_only(!enabled);
@@ -1278,6 +1327,30 @@ mod tests {
             .any(|event| matches!(event, PlayerEvent::Error(e) if e == "startup fixture")));
         assert!(!player.initializing());
         assert!(player.take_events().is_empty());
+    }
+
+    #[cfg(not(feature = "official-only"))]
+    #[test]
+    fn radio_prefers_audio_and_uses_low_latency_even_without_a_separate_audio_track() {
+        let options = HlsSettings {
+            low_latency: false,
+            ..Default::default()
+        };
+        let player = HlsPlayer::new(1, egui::Context::default(), &options).unwrap();
+        player.set_audio_only(true).unwrap();
+        let mut state = player.native.borrow_mut();
+        state.channel = Some("fixture".into());
+        let mut tracks = vec![rendition(1080, "H.264"), rendition(360, "H.264")];
+        let selected = state.preferred_index(&tracks, tracks.first());
+        assert_eq!(tracks[selected].height, 360);
+        assert!(state.selected_live_delivery(&tracks[selected]) == LiveDelivery::LowLatency);
+
+        let mut audio = tracks[0].clone();
+        audio.audio_only = true;
+        tracks.push(audio);
+        let selected = state.preferred_index(&tracks, None);
+        assert!(tracks[selected].audio_only);
+        assert!(state.selected_live_delivery(&tracks[selected]) == LiveDelivery::LowLatency);
     }
 
     #[cfg(not(feature = "official-only"))]

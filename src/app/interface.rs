@@ -6,6 +6,7 @@ mod language;
 mod mini_player;
 mod navigation;
 mod player_settings;
+mod radio;
 mod stream_grid;
 mod watch_details;
 use super::icons::{icon_button, icon_control, Icon};
@@ -2101,7 +2102,7 @@ impl Desk {
             && !audio
             && video.width() >= minimum.x
             && video.height() >= minimum.y;
-        if native && visible && self.watch_shortcuts_allowed() {
+        if (audio || native && visible) && self.watch_shortcuts_allowed() {
             let click = ui.interact(video, ui.id().with("video-play-pause"), Sense::click());
             if click.clicked_by(egui::PointerButton::Primary) {
                 click.surrender_focus();
@@ -2116,6 +2117,8 @@ impl Desk {
             && status.starts_with("Подключение");
         if connecting {
             idle_cover(ui, video, self.logo.id(), false, true);
+        } else if audio {
+            self.radio_cover(ui, video, seek == Some(true));
         } else if open && !visible {
             ui.painter().rect_filled(video, 0., WELL);
             if video.height() >= 40. {
@@ -2124,8 +2127,6 @@ impl Desk {
                     egui::Align2::CENTER_CENTER,
                     if detached {
                         crate::i18n::text("Видео в окне PiP")
-                    } else if audio {
-                        crate::i18n::text("Только аудио")
                     } else {
                         crate::i18n::text("Разверните окно для просмотра видео")
                     },
