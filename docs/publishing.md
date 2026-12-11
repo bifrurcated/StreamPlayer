@@ -11,18 +11,28 @@
 
 ### Подпись портативной версии
 
-1. В Azure создайте ресурс **Artifact Signing**, пройдите проверку издателя и создайте профиль сертификата **Public Trust**. Возьмите региональный endpoint из ресурса. [Настройка Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)
-2. В Microsoft Entra зарегистрируйте приложение для GitHub Actions. На профиле сертификата выдайте его service principal роль **Artifact Signing Certificate Profile Signer**. В **Certificates & secrets → Federated credentials → Add credential** выберите **Other issuer**. Укажите издателя токенов `https://token.actions.githubusercontent.com`, аудиторию `api://AzureADTokenExchange` и субъект `repo:bifrurcated@55530887/StreamPlayer@1483073914:environment:windows-signing`. При переносе репозитория возьмите актуальный префикс субъекта из настроек OIDC GitHub. [Федерация в Entra](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust#other-identity-providers) · [OIDC GitHub](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims) · [Роли Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/tutorial-assign-roles)
-3. В **Settings → Environments → windows-signing** добавьте секреты и переменные из таблицы. В **Deployment branches and tags** разрешите ветку `master`. GitHub Actions получает временный токен Azure через OIDC.
+1. После одобрения заявки SignPath Foundation подключите проект к **Trusted Build System → GitHub.com**. Для подписи выберите GitHub-репозиторий `bifrurcated/StreamPlayer`, ветку `master` и GitHub-hosted runners. Установите для выпуска политику подписи с сертификатом фонда и ручным одобрением каждого запроса. Выдайте токен CI-пользователю с правом отправлять запросы по этой политике. [Интеграция SignPath с GitHub](https://docs.signpath.io/trusted-build-systems/github) · [Политики подписи](https://docs.signpath.io/projects)
+2. Создайте конфигурацию артефакта на основе [`stream-player-exe.xml`](https://github.com/bifrurcated/StreamPlayer/blob/master/.signpath/stream-player-exe.xml). GitHub передаёт ZIP со своим EXE и версию из метаданных собранного файла. SignPath сверяет имя продукта, имя файла и версию.
+3. В **Settings → Environments → windows-signing** добавьте секрет и переменные из таблицы. Окружение ограничено веткой `master`.
 
 | Тип | Название | Значение |
 | --- | --- | --- |
-| Secret | `AZURE_CLIENT_ID` | Application (client) ID приложения Entra |
-| Secret | `AZURE_TENANT_ID` | Directory (tenant) ID |
-| Secret | `AZURE_SUBSCRIPTION_ID` | ID подписки с ресурсом Artifact Signing |
-| Variable | `ARTIFACT_SIGNING_ENDPOINT` | Endpoint региона, например `https://eus.codesigning.azure.net/` |
-| Variable | `ARTIFACT_SIGNING_ACCOUNT` | Имя ресурса Artifact Signing |
-| Variable | `ARTIFACT_SIGNING_PROFILE` | Имя профиля сертификата Public Trust |
+| Secret | `SIGNPATH_API_TOKEN` | Токен отправителя запросов |
+| Variable | `SIGNPATH_ORGANIZATION_ID` | Идентификатор организации SignPath |
+| Variable | `SIGNPATH_PROJECT_SLUG` | Slug проекта, например `stream-player` |
+| Variable | `SIGNPATH_SIGNING_POLICY_SLUG` | Slug политики, например `release-signing` |
+| Variable | `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Slug конфигурации артефакта, например `stream-player-exe` |
+
+Запустите **Actions → Windows** на `master` с включённым `sign_portable`. Одобрите запрос в SignPath, пока задание ожидает подпись. После проверки Authenticode и метки времени Actions упакует подписанный EXE. [Процесс одобрения](https://docs.signpath.io/projects#approval-process)
+
+### Code signing policy
+
+Stream Player is preparing to apply for free code signing from SignPath Foundation. This policy describes the intended process for releases signed after acceptance.
+
+- We sign `stream-player.exe` built from this repository on GitHub-hosted Windows runners. The portable ZIP may contain separately distributed runtimes and libraries.
+- [bifrurcated](https://github.com/bifrurcated) maintains the repository, reviews outside contributions and approves signing requests. Accounts with access to source or signing are required to use multifactor authentication.
+- The workflow verifies Authenticode and the timestamp before packaging. Signed releases will carry the attribution “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
+- The [privacy policy](privacy.md) describes network requests and third-party services used by Stream Player.
 
 ## Microsoft Store
 

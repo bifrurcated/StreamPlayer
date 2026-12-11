@@ -18,4 +18,4 @@ Select a screenshot to open it at full resolution.
 
 [![Stream Player showing a live Twitch stream alongside chat](docs/screenshots/player.png)](https://raw.githubusercontent.com/bifrurcated/StreamPlayer/master/docs/screenshots/player.png)
 
-[User guide (Russian)](docs/user-guide.md) · [Build from source (Russian)](docs/build.md) · [Privacy (Russian)](docs/privacy.md) · [MIT license](LICENSE)
+[User guide (Russian)](docs/user-guide.md) · [Build from source (Russian)](docs/build.md) · [Privacy (Russian)](docs/privacy.md) · [Code signing policy](docs/publishing.md#code-signing-policy) · [MIT license](LICENSE)

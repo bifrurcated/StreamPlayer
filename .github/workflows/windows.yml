@@ -12,7 +12,7 @@ on:
         type: string
         required: false
       sign_portable:
-        description: 'Sign the portable EXE with Azure Artifact Signing'
+        description: 'Sign the portable EXE with SignPath Foundation'
         type: boolean
         default: true
 
@@ -23,6 +23,9 @@ jobs:
   build-and-test:
     runs-on: windows-2025
     timeout-minutes: 30
+    outputs:
+      unsigned-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+      version: ${{ steps.release-version.outputs.version }}
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
       RUSTFLAGS: '-C target-feature=+crt-static'
@@ -41,8 +44,20 @@ jobs:
         run: cargo build --target x86_64-pc-windows-msvc --release --locked
       - name: Test
         run: cargo test --target x86_64-pc-windows-msvc --release --locked
+      - name: Read the release version from the tested EXE
+        if: github.event_name == 'workflow_dispatch' && inputs.sign_portable
+        id: release-version
+        shell: pwsh
+        run: |
+          $exe = Get-Item -LiteralPath target/x86_64-pc-windows-msvc/release/stream-player.exe
+          $version = $exe.VersionInfo.ProductVersion
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$') {
+            throw 'Expected a version in the Windows executable metadata'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Transfer the tested EXE
         if: github.event_name == 'workflow_dispatch'
+        id: upload-unsigned
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stream-player-unsigned-exe
@@ -54,25 +69,24 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.sign_portable
     needs: build-and-test
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 70
     environment: windows-signing
     permissions:
       contents: read
-      id-token: write
+      actions: read
     steps:
       - name: Check signing configuration
         shell: pwsh
         env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
-          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
         run: |
           $required = @(
-            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
-            'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE'
+            'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG',
+            'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_ARTIFACT_CONFIGURATION_SLUG'
           )
           $missing = $required | Where-Object {
             [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_))
@@ -80,27 +94,20 @@ jobs:
           if ($missing) {
             throw "Missing settings in the windows-signing environment: $($missing -join ', ')"
           }
-      - name: Download the tested EXE
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Submit the tested EXE to SignPath
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
         with:
-          name: stream-player-unsigned-exe
-          path: release-bin
-      - name: Log in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign stream-player.exe
-        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
-        with:
-          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
-          files: ${{ github.workspace }}/release-bin/stream-player.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build-and-test.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: release-bin
+          parameters: |
+            version: ${{ toJSON(needs.build-and-test.outputs.version) }}
       - name: Verify signature and timestamp
         shell: pwsh
         run: |

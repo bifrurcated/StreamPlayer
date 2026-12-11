@@ -18,4 +18,4 @@ Stream Player — портативное приложение для просм�
 
 [![Прямой эфир Twitch и чат в окне Stream Player](screenshots/player.png)](https://raw.githubusercontent.com/bifrurcated/StreamPlayer/master/docs/screenshots/player.png)
 
-[Руководство пользователя](user-guide.md) · [Сборка](build.md) · [Конфиденциальность](privacy.md) · [Лицензия MIT](../LICENSE)
+[Руководство пользователя](user-guide.md) · [Сборка](build.md) · [Конфиденциальность](privacy.md) · [Политика подписи кода](publishing.md#code-signing-policy) · [Лицензия MIT](../LICENSE)
