@@ -18,10 +18,11 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, IsIconic, PostMessageW, RegisterWindowMessageW,
         SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOSIZE, SWP_NOZORDER,
-        SW_HIDE, SW_SHOWNA, WM_NCDESTROY, WM_SIZE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        SW_HIDE, SW_SHOWNA, WM_LBUTTONDOWN, WM_NCDESTROY, WM_SIZE, WS_CHILD, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS,
     },
     UI::{
-        Input::KeyboardAndMouse::EnableWindow,
+        Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
     },
 };
@@ -79,6 +80,14 @@ unsafe extern "system" fn observe_size(
     id: usize,
     data: usize,
 ) -> LRESULT {
+    if msg == WM_LBUTTONDOWN {
+        // A click in the already-active parent need not trigger native activation.
+        // Return keyboard input from the child WebView before winit handles the click.
+        if GetFocus() != hwnd {
+            SetFocus(hwnd);
+        }
+        return DefSubclassProc(hwnd, msg, w, l);
+    }
     let state = &*(data as *const WindowObserver);
     if msg == state.message {
         let minimized = IsIconic(hwnd) != 0;
@@ -94,6 +103,38 @@ unsafe extern "system" fn observe_size(
         RemoveWindowSubclass(hwnd, Some(observe_size), id);
     }
     DefSubclassProc(hwnd, msg, w, l)
+}
+
+#[cfg(test)]
+#[test]
+fn clicking_the_parent_returns_keyboard_focus_from_the_embedded_surface() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_POPUP};
+    unsafe {
+        let parent = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            null_mut(),
+            WS_POPUP,
+            0,
+            0,
+            640,
+            480,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        assert!(!parent.is_null());
+        let window = VideoWindow::under(parent).unwrap();
+        SetFocus(window.hwnd);
+        assert_eq!(GetFocus(), window.hwnd);
+        SendMessageW(window.hwnd, WM_LBUTTONDOWN, 0, 0);
+        assert_eq!(GetFocus(), window.hwnd);
+        SendMessageW(parent, WM_LBUTTONDOWN, 0, 0);
+        assert_eq!(GetFocus(), parent);
+        drop(window);
+        DestroyWindow(parent);
+    }
 }
 
 impl VideoWindow {
