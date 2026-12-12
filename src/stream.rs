@@ -1390,14 +1390,17 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
         let poll_started = Instant::now();
         let update = (|| -> Result<(bool, u64)> {
             let mut list = media_playlist(&client, &url)?;
-            if shared.delivery != LiveDelivery::LowLatency && !buffered && !list.ended {
+            // In fixed 720p an unfinished segment can hold up the whole batch
+            // before the decoder has any ready video. Start on published media.
+            let completed_only = !buffered || variant.height >= 720;
+            if shared.delivery != LiveDelivery::LowLatency && completed_only && !list.ended {
                 list.segments.retain(|s| !s.prefetch);
                 if let LiveDelivery::Adaptive { low_latency } = shared.delivery {
                     // Keep a small lead for preparing the next rendition at the same program time.
                     let lag = if low_latency { 1 } else { 2 };
                     list.segments
                         .truncate(list.segments.len().saturating_sub(lag).max(1));
-                } else if !hd_low_latency && list.segments.len() > 1 {
+                } else if !buffered && !hd_low_latency && list.segments.len() > 1 {
                     list.segments.pop();
                 }
             }
@@ -1445,7 +1448,7 @@ fn run(route: LiveRoute, login: String, shared: &Shared, archive: SyncSender<(Re
             }
             let ready = &list.segments[start..];
             if !list.ended
-                && fixed_hd
+                && variant.height >= 720
                 && shared.delivery.fixed_parallel()
                 && !variant.via_proxy
                 && pump.last_sequence.is_none()
@@ -1926,6 +1929,57 @@ mod tests {
         let mut bytes = Vec::new();
         feed.read_to_end(&mut bytes).unwrap();
         assert_eq!(&bytes, b"1234");
+    }
+
+    #[test]
+    fn fixed_720p_starts_with_complete_media_when_twitch_advertises_unfinished_segments() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let (done, served) = channel();
+        let server = thread::spawn(move || {
+            let reply = |socket: &mut std::net::TcpStream, body: &str| {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            };
+            let (mut list, _) = listener.accept().unwrap();
+            assert_eq!(request_line(&list), "GET /list HTTP/1.1");
+            reply(&mut list, "#EXTM3U\n#EXTINF:2,\n/1\n#EXTINF:2,\n/2\n#EXTINF:2,\n/3\n#EXT-X-TWITCH-PREFETCH:/pending\n#EXT-X-TWITCH-PREFETCH:/next\n");
+            let mut completed = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let line = request_line(&socket);
+                let path = line.split_whitespace().nth(1).unwrap();
+                assert!(matches!(path, "/1" | "/2" | "/3"), "{line}");
+                completed.push(path.to_owned());
+                reply(&mut socket, &path[1..]);
+            }
+            completed.sort();
+            assert_eq!(completed, ["/1", "/2", "/3"]);
+            done.send(()).unwrap();
+        });
+        let variant = hls::variants(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720\n/list\n",
+            &base,
+        )
+        .unwrap()
+        .remove(0);
+        let (_session, mut feed) = LiveSession::start_with_options(
+            http_client(None).unwrap(),
+            "test".into(),
+            variant,
+            false,
+            LiveDelivery::BufferedVideo { low_latency: true },
+        )
+        .unwrap();
+        served.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut bytes = [0; 3];
+        feed.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"123");
+        server.join().unwrap();
     }
 
     #[test]

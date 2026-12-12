@@ -1,11 +1,13 @@
 use super::*;
 
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_ROUTE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct CdnRoute {
     direct: Option<Client>,
     active: Option<(String, Client)>,
+    pending: Option<(String, Receiver<Result<Client>>)>,
     attempted: Option<(String, Instant)>,
     startup_checked: bool,
     slow: bool,
@@ -25,9 +27,12 @@ impl CdnRoute {
             return false;
         };
         self.startup_checked = true;
-        self.slow = verify_speed(primary, sample).is_err();
+        self.slow = verify_speed(self.client(primary, host, playlist), sample).is_err();
         if self.slow {
             self.client(primary, host, playlist);
+            // At startup there is no buffer to play while the slower route
+            // downloads media. Give the validated alternative a head start.
+            self.poll_probe(host, STARTUP_ROUTE_WAIT);
         }
         true
     }
@@ -45,20 +50,22 @@ impl CdnRoute {
         {
             self.active = None;
         }
+        self.poll_probe(host, Duration::ZERO);
         if self.active.is_none()
+            && self.pending.is_none()
             && self.slow
             && !self.attempted.as_ref().is_some_and(|(last, when)| {
                 last == host && when.elapsed() < Duration::from_secs(60)
             })
         {
             if let Some(sample) = completed_sample(host, playlist) {
-                self.attempted = Some((host.to_owned(), Instant::now()));
-                self.active = probe(primary, host, sample)
-                    .ok()
-                    .map(|route| (host.to_owned(), route));
-                crate::diagnostics::log(
-                    json!({"event":"hls-cdn-route","ready":self.active.is_some()}),
-                );
+                let (sender, receiver) = sync_channel(1);
+                let (primary, host, sample) = (primary.clone(), host.to_owned(), sample.clone());
+                self.attempted = Some((host.clone(), Instant::now()));
+                self.pending = Some((host.clone(), receiver));
+                thread::spawn(move || {
+                    let _ = sender.send(probe(&primary, &host, &sample));
+                });
             }
         }
         if let Some((_, route)) = &self.active {
@@ -70,6 +77,24 @@ impl CdnRoute {
                 .ok();
         }
         self.direct.as_ref().unwrap_or(primary)
+    }
+
+    fn poll_probe(&mut self, host: &str, wait: Duration) {
+        let Some((candidate, receiver)) = &self.pending else {
+            return;
+        };
+        let result = match receiver.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => return,
+            result => result,
+        };
+        if candidate == host {
+            self.active = result
+                .ok()
+                .and_then(Result::ok)
+                .map(|route| (candidate.clone(), route));
+            crate::diagnostics::log(json!({"event":"hls-cdn-route","ready":self.active.is_some()}));
+        }
+        self.pending = None;
     }
 
     pub(super) fn observe(&mut self, result: &Result<()>, elapsed: Duration, media_ms: i64) {
@@ -158,5 +183,30 @@ mod tests {
         ] {
             assert_eq!(cdn_host(&Url::parse(&url).unwrap()), None);
         }
+    }
+
+    #[test]
+    fn playback_uses_direct_transport_while_the_route_probe_is_pending() {
+        let primary = http_client(None).unwrap();
+        let host = "edge.cloudfront.hls.ttvnw.net";
+        let (send, receive) = sync_channel(1);
+        let mut route = CdnRoute {
+            pending: Some((host.to_owned(), receive)),
+            ..Default::default()
+        };
+        route.client(&primary, host, &[]);
+        assert!(route.pending.is_some());
+        assert!(route.direct.is_some());
+        assert!(route.active.is_none());
+
+        send.send(Ok(primary.http.clone())).unwrap();
+        route.client(&primary, host, &[]);
+        assert!(route.pending.is_none());
+        assert_eq!(
+            route.active.as_ref().map(|(name, _)| name.as_str()),
+            Some(host)
+        );
+        route.client(&primary, "other.cloudfront.hls.ttvnw.net", &[]);
+        assert!(route.active.is_none());
     }
 }
