@@ -1,7 +1,9 @@
 use super::*;
+use std::{net::SocketAddr, sync::mpsc::channel};
 
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_ROUTE_WAIT: Duration = Duration::from_secs(5);
+const ROUTE_RETRY: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 pub(super) struct CdnRoute {
@@ -54,9 +56,10 @@ impl CdnRoute {
         if self.active.is_none()
             && self.pending.is_none()
             && self.slow
-            && !self.attempted.as_ref().is_some_and(|(last, when)| {
-                last == host && when.elapsed() < Duration::from_secs(60)
-            })
+            && !self
+                .attempted
+                .as_ref()
+                .is_some_and(|(last, when)| last == host && when.elapsed() < ROUTE_RETRY)
         {
             if let Some(sample) = completed_sample(host, playlist) {
                 let (sender, receiver) = sync_channel(1);
@@ -130,11 +133,48 @@ fn cdn_host(url: &Url) -> Option<&str> {
 }
 
 fn probe(primary: &HlsClient, host: &str, sample: &Segment) -> Result<Client> {
-    let addresses = crate::network_retry::public_ipv4_routes(primary, host)?;
-    let alternate = transport_builder(None)?
-        .timeout(MEDIA_TIMEOUT)
-        .resolve_to_addrs(host, &addresses)
-        .build()?;
+    let (send, results) = channel();
+    let (http1_host, http1_sample, http1_send) = (host.to_owned(), sample.clone(), send.clone());
+    // A new HTTP/1.1 connection can stay usable when the multiplexed one stalls.
+    thread::spawn(move || {
+        let _ = http1_send.send(probe_address(&http1_host, &http1_sample, None));
+    });
+
+    let (primary, host, sample) = (primary.clone(), host.to_owned(), sample.clone());
+    thread::spawn(move || {
+        let addresses = match crate::network_retry::public_ipv4_routes(&primary, &host) {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                let _ = send.send(Err(error));
+                return;
+            }
+        };
+        // A successful TCP connection alone cannot distinguish a slow edge.
+        for address in addresses.into_iter().take(3) {
+            let (host, sample, send) = (host.clone(), sample.clone(), send.clone());
+            thread::spawn(move || {
+                let _ = send.send(probe_address(&host, &sample, Some(address)));
+            });
+        }
+    });
+
+    let mut last_error = anyhow::anyhow!("No alternate CDN route available");
+    for result in results {
+        match result {
+            Ok(client) => return Ok(client),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+fn probe_address(host: &str, sample: &Segment, address: Option<SocketAddr>) -> Result<Client> {
+    let builder = transport_builder(None)?.timeout(MEDIA_TIMEOUT);
+    let alternate = match address {
+        Some(address) => builder.resolve(host, address),
+        None => builder.http1_only(),
+    }
+    .build()?;
     // Keep the segment URL, TLS hostname and certificate verification when trying another address.
     verify_speed(&alternate, sample)?;
     Ok(alternate)
