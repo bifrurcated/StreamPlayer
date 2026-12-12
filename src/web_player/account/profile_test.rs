@@ -431,6 +431,233 @@ fn evaluate(view: &ICoreWebView2, js: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires WebView2 and a fresh test LOCALAPPDATA"]
+fn twitch_inbox_switches_the_official_website_panels() {
+    let hwnd = telegram_window();
+    recommendations::tests::set_fixture(
+        r#"
+        <!doctype html><style>
+          :root { --color-background-base: #18181b; --color-background-float: #303038; }
+          .fixture-popover {
+            width: 400px; height: 292px; box-shadow: 0 8px 24px black;
+            background: var(--color-background-float);
+          }
+        </style><nav class="top-nav__menu">
+        <button aria-label="Benachrichtigungen" onclick="flip('notifications')">
+          <svg width="20" height="20"><path d="M5 3h14l3 6v12H2V9Z"/></svg>
+        </button>
+        <button data-a-target="whisper-box-button" onclick="flip('threads-box')">Whispers</button>
+        <button aria-label="Streamer-Grüße" onclick="flip('shouts')">
+          <svg width="20" height="20"><path d="m13 17 9 5V2l-9 5H4Z"/></svg>
+        </button>
+        <span data-test-selector="onsite-notifications__badge">1</span>
+        <span class="whispers__pill">2</span>
+        <span class="badge--NzBhR">3</span>
+        </nav>
+        <div id="notifications" data-test-selector="center-window__balloon" hidden>
+          <div class="fixture-popover">
+          <div style="flex:none">My Twitch
+            <div class="tw-popover-header__icon-slot--right"><button>Settings</button><button>Close</button></div>
+          </div>
+          <section class="center-window__long-scrollable-area"><p style="height:1200px">Notifications</p></section>
+          </div>
+        </div>
+        <div id="threads-box" hidden></div>
+        <div id="portal">
+        <div id="whisper-dialog" role="dialog" hidden>
+          <div class="fixture-popover">
+          <header data-a-target="whispers-threads-box__header" style="flex:none">
+            <button data-a-target="whisper-settings-button">Settings</button>
+            <button data-a-target="whisper-close-button">Close</button>
+            <button id="open-thread" onclick="flip('threads-box'); flip('thread')">Open conversation</button>
+          </header>
+          <input id="threads-box-filter" style="background:#17171a" aria-label="Search users">
+          <div class="whispers-threads-box__scrollable-area"><div class="scrollable-area" style="height:240px;overflow:hidden">
+            <p class="whispers-list-item" style="height:1280px;background:var(--color-background-base)">Personal messages</p>
+          </div></div>
+          </div>
+        </div>
+        </div>
+        <aside id="thread" data-test-selector="thread__wrapper" data-a-target="whisper-thread-fixture" hidden>
+          <input aria-label="Message">
+          <button aria-label="Close conversation" onclick="flip('thread')">Close conversation</button>
+          <button aria-label="Settings">Settings</button>
+        </aside>
+        <div id="shouts" role="dialog" aria-label="Streamer-Grüße" hidden>
+          <div class="fixture-popover">
+            <div id="CreatorMessagesPopover-header">Shouts
+              <div class="tw-popover-header__icon-slot--right"><button>Settings</button><button>Close</button></div>
+            </div>
+            <div class="scrollable-area scrollableFeed--fixture" style="max-height:340px">
+              <p style="height:1200px">Streamer Shouts</p>
+            </div>
+          </div>
+        </div>
+        <main>Directory content</main>
+        <script>
+          function flip(id) {
+            const panel = document.getElementById(id === 'threads-box' ? 'whisper-dialog' : id);
+            panel.hidden = !panel.hidden;
+            if (!panel.hidden) document.body.dataset.everOpened = 'yes';
+          }
+        </script>
+    "#,
+    );
+    let ready = Rc::new(RefCell::new(None));
+    let out = ready.clone();
+    let account = AccountView::start(hwnd as isize, None, Purpose::Inbox, move |r| {
+        out.replace(Some(r));
+    })
+    .unwrap();
+    pump_until(|| ready.borrow().is_some());
+    ready.take().unwrap().unwrap();
+    let view = unsafe {
+        account
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CoreWebView2()
+            .unwrap()
+    };
+    let script = |js| evaluate(&view, js);
+    assert_eq!(script("window.streamPlayerInboxBadges()"), "7");
+    assert_eq!(
+        script("document.querySelector('.whispers__pill').hidden = true; window.streamPlayerInboxBadges()"),
+        "5"
+    );
+    assert_eq!(
+        script("document.querySelector('.whispers__pill').hidden = false; window.streamPlayerInboxBadges()"),
+        "7"
+    );
+    assert_eq!(script("Boolean(document.body.dataset.everOpened)"), "false");
+    assert_eq!(
+        script("['nav', 'main'].every(s => getComputedStyle(document.querySelector(s)).visibility === 'hidden')"),
+        "true"
+    );
+    let fills_window = r#"(() => {
+        const panel = document.querySelector('[data-stream-player-inbox-surface]');
+        const card = panel.firstElementChild;
+        const outer = panel.getBoundingClientRect();
+        const inner = card.getBoundingClientRect();
+        const expectedWidth = innerWidth * parseFloat(document.documentElement.style.getPropertyValue('--stream-player-inbox-width')) / 100;
+        return expectedWidth > 0 && expectedWidth < innerWidth / 2
+            && Math.abs(outer.width - expectedWidth) < 1
+            && Math.abs(outer.height - innerHeight) < 1
+            && Math.abs(inner.right - outer.right) < 1
+            && Math.abs(inner.bottom - outer.bottom) < 1;
+    })()"#;
+    for (panel, id) in [
+        ("notifications", "notifications"),
+        ("whispers", "whisper-dialog"),
+        ("shouts", "shouts"),
+    ] {
+        let run = || {
+            let value = Rc::new(RefCell::new(None));
+            let out = value.clone();
+            account
+                .select_inbox_panel(panel, move |state| {
+                    out.replace(Some(state));
+                })
+                .unwrap();
+            pump_until(|| value.borrow().is_some());
+            value.take().unwrap()
+        };
+        assert!((0..4).any(|_| run() == "opened"), "{panel} did not open");
+        assert_eq!(
+            script("[...document.querySelectorAll('[data-stream-player-inbox-surface]')].filter(e => !e.hidden && getComputedStyle(e).visibility === 'visible').map(e => e.id)"),
+            serde_json::json!([id]).to_string()
+        );
+        assert_eq!(
+            script(fills_window),
+            "true",
+            "{panel} must fill the WebView"
+        );
+        let card_color = script("getComputedStyle(document.querySelector('[data-stream-player-inbox-surface] .fixture-popover')).backgroundColor");
+        assert_eq!(
+            card_color,
+            if panel == "whispers" {
+                "\"rgb(32, 32, 37)\""
+            } else {
+                "\"rgb(48, 48, 56)\""
+            }
+        );
+        assert_eq!(
+            script("[...document.querySelectorAll('[data-stream-player-inbox-surface] :is(.tw-popover-header__icon-slot--right, [data-a-target=whisper-settings-button], [data-a-target=whisper-close-button])')].every(el => getComputedStyle(el).display === 'none')"),
+            "true"
+        );
+        let scroll = r#"(() => {
+            const panel = document.querySelector('[data-stream-player-inbox-surface]');
+            const list = panel.querySelector('.center-window__long-scrollable-area, .scrollable-area');
+            const header = panel.firstElementChild.firstElementChild;
+            const headerTop = header.getBoundingClientRect().top;
+            list.scrollTop = 120;
+            return list.scrollTop === 120 && panel.scrollTop === 0
+                && header.getBoundingClientRect().top === headerTop
+                && getComputedStyle(list).overflowY === 'auto'
+                && Math.abs(list.getBoundingClientRect().bottom - innerHeight) < 1;
+        })()"#;
+        assert_eq!(
+            script(scroll),
+            "true",
+            "{panel} list must scroll independently"
+        );
+        if panel == "whispers" {
+            assert_eq!(
+                script("['.whispers-list-item', '#threads-box-filter'].map(selector => getComputedStyle(document.querySelector(selector)).backgroundColor)"),
+                r#"["rgb(32, 32, 37)","rgb(23, 23, 26)"]"#
+            );
+            let open = "document.querySelector('#open-thread').click(); getComputedStyle(document.querySelector('#thread input')).visibility";
+            assert_eq!(script(open), "\"visible\"");
+            script("requestAnimationFrame(() => requestAnimationFrame(() => document.body.dataset.threadReady = 'yes'))");
+            pump_until(|| script("document.body.dataset.threadReady === 'yes'") == "true");
+            assert_eq!(script("window.streamPlayerInboxBadges()"), "15");
+            assert_eq!(
+                script("[...document.querySelectorAll('#thread button')].every(button => getComputedStyle(button).display === 'none')"),
+                "true"
+            );
+            account
+                .inbox_action("window.streamPlayerBackToWhispers()")
+                .unwrap();
+            pump_until(|| script("!document.querySelector('#whisper-dialog').hidden") == "true");
+            assert_eq!(script(open), "\"visible\"");
+        }
+    }
+    let original_viewport = script("[innerWidth, innerHeight]");
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        assert_ne!(
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                432,
+                375,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+            ),
+            0
+        );
+    }
+    account.resize().unwrap();
+    pump_until(|| {
+        script("[innerWidth, innerHeight]") != original_viewport && script(fills_window) == "true"
+    });
+    assert_eq!(
+        script("getComputedStyle(document.querySelector('#thread input')).visibility"),
+        "\"hidden\""
+    );
+    account
+        .inbox_action("window.streamPlayerCloseInbox()")
+        .unwrap();
+    assert_eq!(script("document.querySelector('#shouts').hidden"), "true");
+    assert_eq!(script("window.streamPlayerInboxBadges()"), "7");
+    drop(view);
+    drop(account);
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+}
+
+#[test]
 #[ignore = "requires public Telegram, WebView2 and a fresh test LOCALAPPDATA"]
 fn telegram_search_pages_results_and_returns_to_history() {
     let hwnd = telegram_window();

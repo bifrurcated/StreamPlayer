@@ -9,6 +9,11 @@ pub(super) struct Multistream {
     pub(super) audible: Option<usize>,
     pub(super) error: String,
     pub(super) featured: bool,
+    pub(super) split: [Option<f32>; 3],
+    pub(super) theater: bool,
+    pub(super) chat_open: bool,
+    pub(super) chat_channel: Option<String>,
+    pub(super) shared_open: bool,
     pub(super) shared: Vec<ChannelCard>,
     pub(super) shared_pending: Option<(u64, bool)>,
     pub(super) shared_error: Option<String>,
@@ -22,9 +27,15 @@ pub(super) struct Tile {
     pub(super) window: VideoWindow,
     pub(super) status: String,
     pub(super) paused: bool,
+    pub(super) chat: LiveChat,
 }
 
 impl Multistream {
+    pub(super) fn chat_index(&self) -> Option<usize> {
+        let login = self.chat_channel.as_deref()?;
+        self.tiles.iter().position(|tile| tile.channel == login)
+    }
+
     pub(super) fn poll(&mut self) {
         for tile in &mut self.tiles {
             for event in tile.player.take_events() {
@@ -55,6 +66,8 @@ impl Desk {
         }
         self.multistream = Multistream {
             active: true,
+            theater: self.prefs.theater,
+            chat_open: self.chat_open,
             main_muted: self.muted,
             audible: (!self.muted).then_some(0),
             ..Default::default()
@@ -129,6 +142,7 @@ impl Desk {
     pub(super) fn close_multistream(&mut self) {
         if self.multistream.active {
             let state = std::mem::take(&mut self.multistream);
+            self.set_fullscreen(false);
             if let Some(player) = &self.player {
                 let result = player.set_muted(state.main_muted);
                 self.report(result);
@@ -181,6 +195,7 @@ impl Desk {
             window,
             status: "Подключение…".into(),
             paused: false,
+            chat: LiveChat::default(),
         });
         Ok(())
     }
@@ -210,7 +225,10 @@ impl Desk {
     }
 
     pub(super) fn remove_stream(&mut self, index: usize) -> Result<()> {
-        self.multistream.tiles.remove(index - 1);
+        let tile = self.multistream.tiles.remove(index - 1);
+        if self.multistream.chat_channel.as_ref() == Some(&tile.channel) {
+            self.multistream.chat_channel = None;
+        }
         if let Some(selected) = self.multistream.audible {
             if selected == index {
                 self.multistream.audible = None;

@@ -188,6 +188,10 @@ impl Artwork {
         self.entries.clear();
     }
 
+    pub fn failed(&self, url: &str) -> bool {
+        self.entries.get(url).is_some_and(|entry| entry.failed)
+    }
+
     fn texture(&mut self, ctx: &egui::Context, url: &str) -> Option<(egui::TextureId, egui::Vec2)> {
         if url.is_empty() {
             return None;

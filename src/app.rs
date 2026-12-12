@@ -4,7 +4,9 @@ mod chat_recovery;
 mod drops;
 mod emotes;
 mod icons;
+mod inbox;
 mod interface;
+mod live_chat;
 mod multistream;
 mod replay;
 mod telegram;
@@ -26,6 +28,7 @@ use channel_media::{ChannelMedia, ClipFilter};
 use chat_recovery::ChatRecovery;
 use eframe::egui;
 use emotes::{EmoteCatalog, Provider};
+use live_chat::LiveChat;
 use std::rc::Rc;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -107,6 +110,8 @@ fn clamp_recording_position(position_ms: i64, end_ms: i64) -> i64 {
 
 enum Event {
     SharedStreams(u64, Reply<Vec<crate::services::discovery::ChannelCard>>),
+    SidebarTitle(String, String),
+    SidebarAvatars(Vec<(String, String)>),
     Categories(
         browse::CategoryFeed,
         u64,
@@ -210,7 +215,7 @@ struct DeskState {
     auth_cancel: Option<Arc<AtomicBool>>,
     checked: Instant,
     emote_cancel: Arc<AtomicBool>,
-    web_emotes_dirty: bool,
+    web_emotes_revision: u64,
     badges: HashMap<String, (String, String)>,
     emotes: EmoteCatalog,
     source: Source,
@@ -242,10 +247,10 @@ pub struct Desk {
     clearing_cache: bool,
     cleared_cache: Option<Reply<u64>>,
     window: VideoWindow,
-    chat_window: VideoWindow,
-    live_chat: Option<(String, WebPlayer)>,
-    live_chat_recovery: ChatRecovery,
+    live_chat: LiveChat,
     drops: drops::Drops,
+    inbox: inbox::Inbox,
+    inbox_window: VideoWindow,
     art: Artwork,
     logo: egui::TextureHandle,
     language_picker: Option<interface::LanguagePicker>,
@@ -294,7 +299,7 @@ impl Desk {
         let services = Services::new()?;
         let window = VideoWindow::new(cc)?;
         let auth_window = VideoWindow::new(cc)?;
-        let chat_window = VideoWindow::new(cc)?;
+        let inbox_window = VideoWindow::new(cc)?;
         interface::style(&cc.egui_ctx);
         let login = services.saved_login();
         let mut client_id = std::env::var("TWITCH_CLIENT_ID")
@@ -338,7 +343,7 @@ impl Desk {
             auth_cancel: None,
             checked: Instant::now(),
             emote_cancel: Arc::new(false.into()),
-            web_emotes_dirty: true,
+            web_emotes_revision: 0,
             badges: HashMap::new(),
             emotes: EmoteCatalog::default(),
             source: Source::Live,
@@ -388,10 +393,10 @@ impl Desk {
             clearing_cache: false,
             cleared_cache: None,
             window,
-            chat_window,
-            live_chat: None,
-            live_chat_recovery: ChatRecovery::default(),
+            live_chat: LiveChat::default(),
             drops: drops::Drops::default(),
+            inbox: inbox::Inbox::default(),
+            inbox_window,
             page: Page::Home,
             channel_tab: ChannelTab::Home,
             channel_media: ChannelMedia::default(),
@@ -572,58 +577,53 @@ impl Desk {
             || live && (self.page == Page::Watch || self.state.media_open)
     }
 
-    fn ensure_live_chat(&mut self) -> Result<()> {
-        if self.live_chat.is_none() {
-            let view = WebPlayer::new_chat(
-                self.chat_window.handle(),
-                self.ctx.clone(),
-                self.web_profile,
-            )?;
-            self.live_chat = Some((String::new(), view));
-        }
-        let (channel, view) = self.live_chat.as_mut().unwrap();
-        if channel != &self.channel_login {
-            view.open_channel(&self.channel_login)?;
-            channel.clone_from(&self.channel_login);
-            self.state.web_emotes_dirty = true;
-        }
-        Ok(())
-    }
-    fn restore_live_chat(&mut self) -> bool {
-        let now = Instant::now();
-        // A new chat waits for the initial player startup. An existing chat
-        // remains available while switching engines.
-        if self.live_chat.is_none() && self.player.as_ref().is_some_and(|p| p.initializing()) {
-            return false;
-        }
-        if !self.live_chat_recovery.may_start(now) {
-            return false;
-        }
-        if let Err(error) = self.ensure_live_chat() {
-            self.live_chat_failed(crate::i18n::format(
-                "Не удалось открыть чат Twitch: {0}",
-                &[format!("{:#}", error)],
-            ));
-            return false;
-        }
-        if self
-            .live_chat
-            .as_ref()
-            .is_some_and(|(_, view)| view.bridge_ready())
-        {
-            self.live_chat_recovery.connected(now);
-            return true;
-        }
-        if self.live_chat_recovery.startup_timed_out(now) {
-            self.live_chat_failed(crate::i18n::text("Чат Twitch не успел подключиться").into());
-        }
-        false
+    fn live_chat_channel(&self) -> &str {
+        self.multistream
+            .chat_channel
+            .as_deref()
+            .unwrap_or(&self.channel_login)
     }
 
-    fn live_chat_failed(&mut self, message: String) {
-        self.live_chat.take();
-        let delay = self.live_chat_recovery.failed(Instant::now(), message);
-        self.ctx.request_repaint_after(delay.unwrap_or_default());
+    fn active_chat(&self) -> &LiveChat {
+        match self.multistream.chat_index() {
+            Some(index) => &self.multistream.tiles[index].chat,
+            None => &self.live_chat,
+        }
+    }
+
+    fn active_chat_mut(&mut self) -> &mut LiveChat {
+        match self.multistream.chat_index() {
+            Some(index) => &mut self.multistream.tiles[index].chat,
+            None => &mut self.live_chat,
+        }
+    }
+
+    fn restore_live_chat(&mut self) -> bool {
+        match self.multistream.chat_index() {
+            Some(index) => {
+                let tile = &mut self.multistream.tiles[index];
+                tile.chat.restore(
+                    &self.window,
+                    &self.ctx,
+                    self.web_profile,
+                    &tile.channel,
+                    false,
+                )
+            }
+            None => self.live_chat.restore(
+                &self.window,
+                &self.ctx,
+                self.web_profile,
+                &self.channel_login,
+                self.player
+                    .as_ref()
+                    .is_some_and(|player| player.initializing()),
+            ),
+        }
+    }
+
+    fn update_chat_emotes(&mut self) {
+        self.state.web_emotes_revision = self.state.web_emotes_revision.wrapping_add(1);
     }
 
     fn open_channel(&mut self, channel: &str) {
@@ -653,7 +653,7 @@ impl Desk {
         self.report(playback);
     }
     fn refresh_channel(&mut self) {
-        self.live_chat_recovery = ChatRecovery::default();
+        self.live_chat.recovery = ChatRecovery::default();
         self.state.viewers = None;
         self.state.viewer_refresh_pending = false;
         self.state.next_viewer_refresh = Instant::now() + Duration::from_secs(30);
@@ -661,7 +661,7 @@ impl Desk {
         self.state.emote_cancel = Arc::new(false.into());
         self.state.emotes.retain_global_sets();
         self.state.badges.clear();
-        self.state.web_emotes_dirty = true;
+        self.update_chat_emotes();
         self.state.channel_epoch += 1;
         self.channel_media = ChannelMedia::default();
         self.state.channel = None;
@@ -827,6 +827,14 @@ impl Desk {
         self.state.paused = paused;
         Ok(())
     }
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.fullscreen != fullscreen {
+            self.fullscreen = fullscreen;
+            self.browse.popup = false;
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+        }
+    }
     fn adjust_volume(&mut self, steps: i64) -> Result<()> {
         let volume =
             (self.prefs.volume + steps as f64 * 5.).clamp(0., self.prefs.engine.max_volume());
@@ -847,9 +855,8 @@ impl Desk {
     fn open_account(&mut self) {
         self.page = Page::Account;
     }
-    fn open_twitch_chat(&mut self) {
-        let result =
-            TwitchPage::chat(&self.channel_login).and_then(|page| self.open_channel_viewer(page));
+    fn open_twitch_chat(&mut self, channel: &str) {
+        let result = TwitchPage::chat(channel).and_then(|page| self.open_channel_viewer(page));
         self.report(result);
     }
 
@@ -938,9 +945,12 @@ impl Desk {
         self.browse.reset_recommendations();
         let clip = self.clip_view.take().map(|(clip, _)| clip);
         self.drops = drops::Drops::default();
-        self.live_chat.take();
-        self.live_chat_recovery = ChatRecovery::default();
-        self.state.web_emotes_dirty = true;
+        self.inbox.reset_view();
+        self.live_chat = LiveChat::default();
+        for tile in &mut self.multistream.tiles {
+            tile.chat = LiveChat::default();
+        }
+        self.update_chat_emotes();
         if self.prefs.engine == Engine::Web {
             if self.state.media_open {
                 self.switch_engine(Engine::Web);
@@ -957,6 +967,20 @@ impl Desk {
     fn receive(&mut self, ev: Event) -> Result<()> {
         let channel = self.state.channel_epoch;
         match ev {
+            Event::SidebarTitle(login, title) => {
+                self.browse
+                    .sidebar_titles
+                    .insert(login, (Instant::now() + Duration::from_secs(60), title));
+            }
+            Event::SidebarAvatars(avatars) => {
+                let now = Instant::now();
+                for (login, avatar) in avatars {
+                    let lifetime = if avatar.is_empty() { 90 } else { 600 };
+                    self.browse
+                        .sidebar_avatars
+                        .insert(login, (now + Duration::from_secs(lifetime), avatar));
+                }
+            }
             Event::CacheCleared(result) => {
                 self.clearing_cache = false;
                 self.cleared_cache = Some(result);
@@ -1108,11 +1132,11 @@ impl Desk {
             }
             Event::Badges(id, badges) if id == channel => self.state.badges = badges,
             Event::EmotePage(id, set, items) if id == channel => {
-                self.state.web_emotes_dirty = true;
+                self.update_chat_emotes();
                 self.state.emotes.extend(set, items)
             }
             Event::EmoteDone(id, set, result) if id == channel => {
-                self.state.web_emotes_dirty = true;
+                self.update_chat_emotes();
                 let catalog = self.state.emotes.sets.entry(set).or_default();
                 catalog.loading = false;
                 catalog.error = result.err();
@@ -1197,22 +1221,31 @@ impl Desk {
                 self.status = format!("{e:#}");
             }
         }
+        self.poll_inbox();
         self.resume_viewer_page();
-        if let Some((_, chat)) = &self.live_chat {
-            for event in chat.take_events() {
-                match event {
-                    PlayerEvent::WebViewFailed(error) => self.live_chat_failed(error),
-                    PlayerEvent::OpenViewerChat => self.open_twitch_chat(),
-                    PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
-                    PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
-                    PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
-                    PlayerEvent::WatchArrow(direction)
-                        if self.watch_has_description() && self.can_scroll_watch_with_arrows() =>
-                    {
-                        self.watch_arrow_scroll.add_steps(i64::from(direction));
-                    }
-                    _ => {}
+        let selected_chat = self.multistream.chat_index();
+        let mut chat_events = self.live_chat.take_events(&self.ctx);
+        for (index, tile) in self.multistream.tiles.iter_mut().enumerate() {
+            let events = tile.chat.take_events(&self.ctx);
+            if selected_chat == Some(index) {
+                chat_events = events;
+            }
+        }
+        for event in chat_events {
+            match event {
+                PlayerEvent::OpenViewerChat => {
+                    let channel = self.live_chat_channel().to_owned();
+                    self.open_twitch_chat(&channel);
                 }
+                PlayerEvent::CommunityEmotes(enabled) => self.set_community_emotes(enabled),
+                PlayerEvent::EmoteUsed(url) => self.record_emote_use(url),
+                PlayerEvent::RetryCommunityEmotes => self.retry_community_emotes(),
+                PlayerEvent::WatchArrow(direction)
+                    if self.watch_has_description() && self.can_scroll_watch_with_arrows() =>
+                {
+                    self.watch_arrow_scroll.add_steps(i64::from(direction));
+                }
+                _ => {}
             }
         }
         if let Some(p) = &self.player {
@@ -1221,7 +1254,9 @@ impl Desk {
                     continue;
                 }
                 match ev {
-                    PlayerEvent::OpenViewerChat => self.open_twitch_chat(),
+                    PlayerEvent::OpenViewerChat => {
+                        self.open_twitch_chat(&self.channel_login.clone());
+                    }
                     PlayerEvent::CommunityEmotes(_)
                     | PlayerEvent::EmoteUsed(_)
                     | PlayerEvent::RetryCommunityEmotes => {}
@@ -1339,7 +1374,7 @@ impl Desk {
         }
         let count = usage.entry(url).or_default();
         *count = count.saturating_add(1);
-        self.state.web_emotes_dirty = true;
+        self.update_chat_emotes();
         let result = self.prefs.save();
         self.report(result);
     }
@@ -1381,7 +1416,7 @@ impl Desk {
 
     fn set_community_emotes(&mut self, enabled: bool) {
         self.prefs.community_emotes = enabled;
-        self.state.web_emotes_dirty = true;
+        self.update_chat_emotes();
         let result = self.prefs.save();
         self.report(result);
     }

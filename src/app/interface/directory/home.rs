@@ -183,6 +183,12 @@ impl Desk {
             .auto_shrink([false, false])
             .show_with_keys(ui, "sidebar-channels", ScrollKeys::Pane, |ui| {
                 let mut opened = None;
+                let mut hovered = None;
+                let mut missing_avatars = Vec::new();
+                let now = Instant::now();
+                self.browse
+                    .sidebar_avatars
+                    .retain(|_, (expires, _)| *expires > now);
                 let mut load = Vec::new();
                 let mut expand = Vec::new();
                 let mut collapse = None;
@@ -246,8 +252,48 @@ impl Desk {
                         }
                     }
                     for card in cards.into_iter().take(limit) {
-                        if channel_row(ui, &mut self.art, card, false, true).clicked() {
+                        let profile = self
+                            .state
+                            .channel
+                            .as_ref()
+                            .filter(|channel| channel.login == card.login)
+                            .map_or("", |channel| channel.avatar_url.as_str());
+                        let cached = self.browse.sidebar_avatars.get(&card.login);
+                        let shelf = self
+                            .browse
+                            .list(FeedKind::WebHome)
+                            .items
+                            .iter()
+                            .find(|other| other.login == card.login)
+                            .map_or("", |other| other.avatar.as_str());
+                        let avatar = [
+                            profile,
+                            card.avatar.as_str(),
+                            shelf,
+                            cached.map_or("", |(_, url)| url.as_str()),
+                        ]
+                        .into_iter()
+                        .find(|url| !url.is_empty() && !self.art.failed(url));
+                        if avatar.is_none()
+                            && cached.is_none()
+                            && ui.next_widget_position().y <= ui.clip_rect().bottom()
+                            && ui.next_widget_position().y + 42. >= ui.clip_rect().top()
+                            && !missing_avatars.contains(&card.login)
+                        {
+                            missing_avatars.push(card.login.clone());
+                        }
+                        let row = channel_row(
+                            ui,
+                            &mut self.art,
+                            card,
+                            avatar.unwrap_or(&card.avatar),
+                            false,
+                            true,
+                        );
+                        if row.clicked() {
                             opened = Some(card.clone());
+                        } else if row.hovered() && card.live && !self.browse.popup {
+                            hovered = Some((row, card.clone()));
                         }
                     }
                     if let Some(heading) = heading.filter(|_| available > 0) {
@@ -294,9 +340,25 @@ impl Desk {
                         });
                     }
                 }
+                if !missing_avatars.is_empty() {
+                    // Limit public-profile lookups to the visible rows, and don't
+                    // enqueue the same avatar again while the worker is running.
+                    for login in &missing_avatars {
+                        self.browse.sidebar_avatars.insert(
+                            login.clone(),
+                            (now + Duration::from_secs(120), String::new()),
+                        );
+                    }
+                    self.job(move |services| {
+                        Event::SidebarAvatars(services.sidebar_avatars(missing_avatars))
+                    });
+                }
                 if let Some(card) = opened {
                     self.open_card(&card);
                 } else {
+                    if let Some((row, card)) = hovered {
+                        self.sidebar_stream_hint(&row, &card);
+                    }
                     for group in expand.into_iter().filter(|group| Some(*group) != collapse) {
                         self.browse.expand_sidebar(group);
                         ui.ctx().request_repaint();

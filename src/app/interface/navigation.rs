@@ -107,6 +107,7 @@ pub(super) fn channel_row(
     ui: &mut egui::Ui,
     art: &mut Artwork,
     card: &ChannelCard,
+    avatar_url: &str,
     selected: bool,
     show_viewers: bool,
 ) -> egui::Response {
@@ -114,7 +115,7 @@ pub(super) fn channel_row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 42.), Sense::click());
     let viewers = card.viewers.filter(|_| show_viewers && card.live);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let response = if show_viewers {
+    let response = if show_viewers && !card.live {
         response.on_hover_text(format!(
             "{} · {}",
             card.name,
@@ -141,7 +142,7 @@ pub(super) fn channel_row(
             .max_rect(avatar)
             .layout(Layout::top_down(Align::Min)),
     );
-    if art.image(&mut pic, &card.avatar, 28.).is_none() {
+    if art.image(&mut pic, avatar_url, 28.).is_none() {
         ui.painter()
             .circle_filled(center, 14., Color32::from_rgb(76, 51, 109));
         ui.painter().text(
@@ -220,6 +221,86 @@ fn row_labels(ui: &egui::Ui, rect: Rect, name: &str, subtitle: &str, gutter: f32
 }
 
 impl Desk {
+    pub(in crate::app::interface) fn sidebar_stream_hint(
+        &mut self,
+        response: &egui::Response,
+        card: &ChannelCard,
+    ) {
+        let ctx = &response.ctx;
+        let delay = 0.3 - ctx.input(|i| i.pointer.time_since_last_movement());
+        if delay > 0. {
+            ctx.request_repaint_after(Duration::from_secs_f32(delay));
+            return;
+        }
+
+        let title = std::iter::once(&card.title)
+            .chain(
+                self.browse
+                    .list(browse::FeedKind::WebHome)
+                    .items
+                    .iter()
+                    .filter(|other| other.login == card.login)
+                    .map(|other| &other.title),
+            )
+            .find(|title| !title.trim().is_empty());
+        let now = Instant::now();
+        let title = if let Some(title) = title {
+            title.as_str()
+        } else {
+            self.browse
+                .sidebar_titles
+                .retain(|_, (until, _)| *until > now);
+            if !self.browse.sidebar_titles.contains_key(&card.login) {
+                let login = card.login.clone();
+                self.browse.sidebar_titles.insert(
+                    login.clone(),
+                    (now + Duration::from_secs(60), String::new()),
+                );
+                self.job(move |service| {
+                    let title = service
+                        .channel(&login)
+                        .map(|channel| channel.title)
+                        .unwrap_or_default();
+                    Event::SidebarTitle(login, title)
+                });
+            }
+            self.browse.sidebar_titles[&card.login].1.as_str()
+        };
+        let title = if title.trim().is_empty() {
+            card.name.as_str()
+        } else {
+            title.trim()
+        };
+
+        let screen = ctx.screen_rect();
+        let position = egui::pos2(
+            (response.rect.right() + 5.).min(screen.right() - 276.),
+            response.rect.center().y.min(screen.bottom() - 56.),
+        );
+        let tooltip = egui::Area::new(response.id.with("stream-title"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(position)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(RAIL)
+                    .stroke(Stroke::new(1_f32, FAINT))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_max_width(246.);
+                        let mut text = egui::text::LayoutJob::simple(
+                            title.to_owned(),
+                            FontId::proportional(14.),
+                            TEXT,
+                            246.,
+                        );
+                        text.wrap.max_rows = 2;
+                        ui.label(text);
+                    });
+            });
+        self.browse.sidebar_hint_rect = Some(tooltip.response.rect);
+    }
+
     fn submit_header_search(&mut self) {
         let query = std::mem::take(&mut self.input);
         if self.searching_categories() {
@@ -324,7 +405,7 @@ impl Desk {
                             let selected = self.browse.selected == Some(i);
                             let response = match card {
                                 Suggestion::Channel(c) => {
-                                    channel_row(ui, &mut self.art, c, selected, false)
+                                    channel_row(ui, &mut self.art, c, &c.avatar, selected, false)
                                 }
                                 Suggestion::Category(c) => {
                                     category_row(ui, &mut self.art, c, selected)

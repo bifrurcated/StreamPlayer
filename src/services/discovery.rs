@@ -303,6 +303,29 @@ impl Services {
         }
     }
 
+    pub(crate) fn sidebar_avatars(&self, logins: Vec<String>) -> Vec<(String, String)> {
+        let mut cards: Vec<_> = logins
+            .into_iter()
+            .map(|login| ChannelCard {
+                login,
+                ..ChannelCard::default()
+            })
+            .collect();
+        if self.use_helix() {
+            self.fill_missing_avatars(&mut cards);
+        } else {
+            for card in &mut cards {
+                if let Ok(channel) = self.channel(&card.login) {
+                    card.avatar = channel.avatar_url;
+                }
+            }
+        }
+        cards
+            .into_iter()
+            .map(|card| (card.login, card.avatar))
+            .collect()
+    }
+
     pub(crate) fn shared_live_streams(&self, channel_id: &str) -> Result<Vec<ChannelCard>> {
         let response = self.helix(
             Method::GET,

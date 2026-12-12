@@ -991,6 +991,26 @@ impl Desk {
                 {
                     self.open_languages();
                 }
+                for tab in super::inbox::InboxTab::ALL.into_iter().rev() {
+                    let button = icon_button(
+                        &mut right,
+                        tab.icon(),
+                        tab.title(),
+                        true,
+                        self.inbox.open && self.inbox.tab == tab,
+                    );
+                    if button.clicked() {
+                        self.toggle_inbox(tab);
+                    }
+                    if self.inbox.unread(tab) {
+                        let center = button.rect.right_top() + egui::vec2(-6., 6.);
+                        ui.painter().circle_filled(center, 5., PANEL);
+                        ui.painter().circle_filled(center, 3.5, ACCENT);
+                    }
+                    if self.inbox.open && self.inbox.tab == tab {
+                        self.inbox.anchor = Some(egui::pos2(button.rect.right(), rect.bottom()));
+                    }
+                }
                 let mut left = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(rect.shrink2(egui::vec2(12., 0.)))
@@ -1554,8 +1574,7 @@ impl Desk {
             }
         }
     }
-    fn view_buttons(&mut self, ui: &mut egui::Ui, native: bool, seek: Option<bool>) {
-        ui.spacing_mut().item_spacing.x = 4.;
+    fn fullscreen_button(&mut self, ui: &mut egui::Ui) {
         if watch_icon_button(
             ui,
             if self.fullscreen {
@@ -1569,10 +1588,12 @@ impl Desk {
         )
         .clicked()
         {
-            self.fullscreen = !self.fullscreen;
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            self.set_fullscreen(!self.fullscreen);
         }
+    }
+    fn view_buttons(&mut self, ui: &mut egui::Ui, native: bool, seek: Option<bool>) {
+        ui.spacing_mut().item_spacing.x = 4.;
+        self.fullscreen_button(ui);
         if !self.fullscreen {
             let theater = self.prefs.theater;
             if watch_icon_button(
@@ -1845,7 +1866,7 @@ impl Desk {
                 )
                 .changed()
             {
-                self.state.web_emotes_dirty = true;
+                self.update_chat_emotes();
                 let result = self.prefs.save();
                 self.report(result);
             }
@@ -2258,18 +2279,14 @@ impl Desk {
     fn live_chat_panel(&mut self, ui: &mut egui::Ui) -> Rect {
         let area = ui.available_rect_before_wrap();
         let ready = self
-            .live_chat
-            .as_ref()
-            .is_some_and(|(_, view)| view.bridge_ready());
+            .active_chat()
+            .view(self.live_chat_channel())
+            .is_some_and(WebPlayer::bridge_ready);
         if !ready {
             ui.vertical_centered(|ui| {
                 ui.add_space(14.);
-                if let Some(error) = self
-                    .live_chat_recovery
-                    .error
-                    .as_ref()
-                    .filter(|_| !self.live_chat_recovery.waiting())
-                {
+                let recovery = &self.active_chat().recovery;
+                if let Some(error) = recovery.error.as_ref().filter(|_| !recovery.waiting()) {
                     ui.add(egui::Label::new(error).wrap());
                     if icon_button(
                         ui,
@@ -2280,13 +2297,13 @@ impl Desk {
                     )
                     .clicked()
                     {
-                        self.live_chat_recovery = ChatRecovery::default();
+                        self.active_chat_mut().recovery = ChatRecovery::default();
                     }
                 } else {
                     ui.spinner();
                     secondary(
                         ui,
-                        if self.live_chat_recovery.error.is_some() {
+                        if recovery.error.is_some() {
                             crate::i18n::text("Переподключаем чат…")
                         } else {
                             crate::i18n::text("Подключаем чат…")
@@ -2296,6 +2313,86 @@ impl Desk {
             });
         }
         area
+    }
+
+    fn place_live_chats(
+        &mut self,
+        area: Option<Rect>,
+        overlays: [Option<Rect>; 2],
+        scale: f32,
+    ) -> Result<()> {
+        let ready = area.is_some() && self.restore_live_chat();
+        if area.is_none() && !self.keep_live_chat() {
+            self.live_chat = LiveChat::default();
+        }
+        let selected = self.multistream.chat_index();
+        let primary = selected.is_none();
+        let mut result = self.live_chat.place(
+            if primary { area } else { None },
+            primary && ready,
+            overlays,
+            scale,
+        );
+        for (index, tile) in self.multistream.tiles.iter_mut().enumerate() {
+            let active = selected == Some(index);
+            let placed = tile.chat.place(
+                if active { area } else { None },
+                active && ready,
+                overlays,
+                scale,
+            );
+            result = result.and(placed);
+        }
+        result
+    }
+
+    fn sync_live_chat(&mut self, visible: bool) -> Result<()> {
+        let login = self.live_chat_channel();
+        let active = self.active_chat();
+        let Some(chat) = active.view(login) else {
+            return Ok(());
+        };
+        chat.set_watch_keys(
+            visible && self.watch_has_description() && self.can_scroll_watch_with_arrows(),
+        )?;
+        let revision = self.state.web_emotes_revision;
+        if visible && active.emote_revision != Some(revision) {
+            let primary = login == self.channel_login;
+            let sets = Provider::COMMUNITY.into_iter().flat_map(|provider| {
+                provider
+                    .sets()
+                    .into_iter()
+                    .take(if primary { 2 } else { 1 })
+            });
+            let loading =
+                primary && self.state.channel.is_none() && self.state.list_error.is_empty()
+                    || sets.clone().any(|set| {
+                        self.state
+                            .emotes
+                            .sets
+                            .get(&set)
+                            .is_some_and(|value| value.loading)
+                    });
+            let failed =
+                primary && !self.state.list_error.is_empty() && self.state.channel.is_none()
+                    || sets.clone().any(|set| {
+                        self.state
+                            .emotes
+                            .sets
+                            .get(&set)
+                            .is_some_and(|value| value.error.is_some())
+                    });
+            chat.set_web_emotes(serde_json::json!({
+                "channel": login,
+                "items": self.state.emotes.web_items(primary),
+                "loading": loading,
+                "failed": failed,
+                "enabled": self.prefs.community_emotes,
+                "frequent": self.prefs.community_emote_use,
+            }))?;
+            self.active_chat_mut().emote_revision = Some(revision);
+        }
+        Ok(())
     }
 
     fn replay_panel(&mut self, ctx: &egui::Context) {
@@ -2364,16 +2461,31 @@ impl eframe::App for Desk {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.close_player_settings();
-        } else if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.inbox.open && self.inbox.anchor.is_some() {
+                self.close_inbox();
+            } else if self.fullscreen {
+                self.set_fullscreen(false);
+            } else if self.multistream.active {
+                self.multistream.theater = false;
+            }
         }
         self.browse.popup_rect = None;
+        self.browse.sidebar_hint_rect = None;
+        self.inbox.anchor = None;
         let mut live_chat_area = None;
+        let grid = self.page == Page::Watch && self.multistream.active;
+        let theater = if grid {
+            self.multistream.theater
+        } else {
+            self.prefs.theater
+        };
         if !self.fullscreen {
-            if self.page != Page::Watch || !self.prefs.theater {
+            if self.page != Page::Watch || !theater {
                 self.toolbar(ctx);
-                self.navigation(ctx);
+                if !grid {
+                    self.navigation(ctx);
+                }
             }
             if self.chat_open
                 && !self.multistream.active
@@ -2389,6 +2501,12 @@ impl eframe::App for Desk {
                     self.save_chat_width(width);
                 }
             }
+        }
+        if grid && self.multistream.chat_open {
+            let (_, width) = chat_layout::show(ctx, self.prefs.chat_width, 6., |ui| {
+                live_chat_area = Some(self.grid_chat(ui));
+            });
+            self.save_chat_width(width);
         }
         let mut video = None;
         let mut settings = None;
@@ -2468,13 +2586,21 @@ impl eframe::App for Desk {
         if self.page != Page::Clip {
             self.clip_view.take();
         }
-        let login_open = self.browse.after_login.is_some();
         let mini = self.draw_mini_player(ctx, workspace);
         if let Some(mini) = &mini {
             video = mini.video;
             video_clip = None;
             settings = None;
         }
+        if self.browse.popup_rect.is_some() && self.inbox.open {
+            self.close_inbox();
+        }
+        let inbox_popup = if self.language_picker.is_none() && self.browse.after_login.is_none() {
+            self.show_inbox(ctx)
+        } else {
+            None
+        };
+        let login_open = self.browse.after_login.is_some();
         if self.language_picker.is_some() {
             self.language_dialog(ctx);
             video = None;
@@ -2490,7 +2616,15 @@ impl eframe::App for Desk {
         }
         keyboard_scroll::finish_frame(ctx, login_open);
         let account_visible = account.is_some();
-        let popup = (!login_open).then_some(self.browse.popup_rect).flatten();
+        let inbox_popup = inbox_popup.filter(|_| !login_open);
+        let popup = (!login_open)
+            .then(|| {
+                inbox_popup
+                    .map(|(rect, _)| rect)
+                    .or(self.browse.popup_rect)
+                    .or(self.browse.sidebar_hint_rect)
+            })
+            .flatten();
         let native_overlays = [popup, mini.as_ref().map(|mini| mini.bounds)];
         let scale = ctx.pixels_per_point();
         if self
@@ -2511,51 +2645,22 @@ impl eframe::App for Desk {
             }
         }
         self.auth_window.clip_surface(None, native_overlays, scale);
-        let chat_ready = live_chat_area.is_some() && self.restore_live_chat();
-        if live_chat_area.is_none() && !self.keep_live_chat() {
-            self.live_chat.take();
-            self.live_chat_recovery = ChatRecovery::default();
-        }
-        if self
-            .chat_window
-            .place_surface(live_chat_area, ctx.pixels_per_point(), chat_ready)
-        {
-            if let Some((_, chat)) = &self.live_chat {
-                let result = chat.resize_to_parent(live_chat_area.is_some());
+        let inbox_area = inbox_popup.and_then(|(_, area)| area).or_else(|| {
+            self.inbox
+                .view
+                .as_ref()
+                .map(|_| Rect::from_min_size(egui::pos2(-2400., -1400.), egui::vec2(430., 480.)))
+        });
+        if self.inbox_window.place(inbox_area, scale) {
+            if let Some(view) = self.inbox.view.as_ref() {
+                let result = view.resize();
                 self.report(result);
             }
         }
-        self.chat_window.clip_surface(None, native_overlays, scale);
-        if let Some((_, chat)) = &self.live_chat {
-            let scroll_keys = live_chat_area.is_some()
-                && self.watch_has_description()
-                && self.can_scroll_watch_with_arrows();
-            let result = chat.set_watch_keys(scroll_keys);
-            self.report(result);
-        }
-        if live_chat_area.is_some() && self.state.web_emotes_dirty {
-            if let Some((_, chat)) = &self.live_chat {
-                let sets = Provider::COMMUNITY.into_iter().flat_map(Provider::sets);
-                let items = self.state.emotes.web_items();
-                let loading = self.state.channel.is_none() && self.state.list_error.is_empty()
-                    || sets
-                        .clone()
-                        .any(|s| self.state.emotes.sets.get(&s).is_some_and(|v| v.loading));
-                let failed = !self.state.list_error.is_empty() && self.state.channel.is_none()
-                    || sets.clone().any(|s| {
-                        self.state
-                            .emotes
-                            .sets
-                            .get(&s)
-                            .is_some_and(|v| v.error.is_some())
-                    });
-                let sent = chat.set_web_emotes(serde_json::json!({
-                    "channel":self.channel_login,"items":items,"loading":loading,"failed":failed,"enabled":self.prefs.community_emotes,"frequent":self.prefs.community_emote_use
-                }));
-                self.state.web_emotes_dirty = sent.is_err();
-                self.report(sent);
-            }
-        }
+        let placed = self.place_live_chats(live_chat_area, native_overlays, scale);
+        self.report(placed);
+        let synced = self.sync_live_chat(live_chat_area.is_some());
+        self.report(synced);
         let single_watch = self.page == Page::Watch && !self.multistream.active;
         self.window
             .set_video_mouse_input(self.prefs.engine != Engine::Hls || !single_watch);
@@ -2595,7 +2700,7 @@ impl eframe::App for Desk {
         {
             tile.window
                 .place(if login_open { None } else { rect }, scale);
-            tile.window.show_under_overlay(popup, scale);
+            tile.window.clip_surface(None, [popup, clip.1[2]], scale);
         }
         if let Some(action) = mini.and_then(|mini| mini.action) {
             self.handle_mini_player(action);

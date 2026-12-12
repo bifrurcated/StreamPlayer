@@ -8,10 +8,11 @@ use std::{
 };
 use url::Url;
 use webview2_com::{
-    ClearBrowsingDataCompletedHandler, CoTaskMemPWSTR,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
+    CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler,
 };
 use windows::{
     core::{Interface, BOOL, HSTRING, PWSTR},
@@ -24,6 +25,7 @@ pub(crate) use recommendations::RecommendationView;
 enum Purpose {
     Clear,
     Viewer(TwitchPage),
+    Inbox,
     Telegram(Url),
     TelegramReader(crate::telegram::reader::Reader),
     Recommendations,
@@ -34,6 +36,7 @@ impl Purpose {
         match self {
             Self::Clear => None,
             Self::Viewer(page) => Some(page.as_str()),
+            Self::Inbox => Some("https://www.twitch.tv/directory"),
             Self::Telegram(url) => Some(url.as_str()),
             Self::TelegramReader(reader) => Some(reader.page.url()),
             Self::Recommendations => Some(recommendations::TWITCH_HOME),
@@ -41,13 +44,14 @@ impl Purpose {
     }
 
     fn allows(&self, uri: &str) -> bool {
-        if matches!(self, Self::Recommendations) {
+        if matches!(self, Self::Inbox | Self::Recommendations) {
             return Url::parse(uri).is_ok_and(|url| {
                 is_web_link(&url)
                     && url.scheme() == "https"
                     && url.port().is_none()
                     && url.host_str() == Some("www.twitch.tv")
-                    && url.path() == "/"
+                    && (url.path() == "/"
+                        || matches!(self, Self::Inbox) && url.path() == "/directory")
             });
         }
         if let Self::TelegramReader(reader) = self {
@@ -68,7 +72,7 @@ impl Purpose {
     }
 
     fn uses_linked_profile(&self) -> bool {
-        matches!(self, Self::Viewer(_) | Self::Recommendations)
+        matches!(self, Self::Viewer(_) | Self::Inbox | Self::Recommendations)
     }
 
     fn preview_post(&self, uri: &str) -> bool {
@@ -78,7 +82,7 @@ impl Purpose {
     }
 
     fn retryable_navigation(&self, error: COREWEBVIEW2_WEB_ERROR_STATUS, http_status: i32) -> bool {
-        if matches!(self, Self::Recommendations)
+        if matches!(self, Self::Recommendations | Self::Inbox)
             || matches!(self, Self::Telegram(start) if start.host_str() == Some("web.telegram.org"))
         {
             if http_status >= 400 {
@@ -117,13 +121,14 @@ fn preview_post_path(start: &Url, path: &str) -> bool {
     })
 }
 
-/// Account pages have no script injection, native bridge or player callbacks.
+/// Authenticated Twitch and Telegram surfaces without player callbacks.
 pub(crate) struct AccountView {
     parent: HWND,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     purpose: Purpose,
     last_navigation: Cell<Option<u64>>,
     auto_retried: Cell<bool>,
+    inbox_scale: Cell<f32>,
     notify: Box<dyn Fn(Result<()>)>,
     _lease: Option<std::fs::File>,
     _apartment: Apartment,
@@ -145,6 +150,68 @@ impl AccountView {
         notify: impl Fn(Result<()>) + 'static,
     ) -> Result<Rc<Self>> {
         Self::start(parent, Some(slot), Purpose::Viewer(page), notify)
+    }
+
+    pub fn open_inbox(
+        parent: isize,
+        slot: AccountProfile,
+        notify: impl Fn(Result<()>) + 'static,
+    ) -> Result<Rc<Self>> {
+        Self::start(parent, Some(slot), Purpose::Inbox, notify)
+    }
+
+    pub fn select_inbox_panel(
+        &self,
+        panel: &'static str,
+        notify: impl Fn(String) + 'static,
+    ) -> Result<()> {
+        let script = format!(
+            "window.streamPlayerSelectInbox?.({}, {})",
+            serde_json::to_string(panel)?,
+            self.inbox_scale.get(),
+        );
+        self.read_inbox(&script, move |value| notify(value.unwrap_or_default()))
+    }
+
+    pub fn inbox_badges(&self, notify: impl Fn(Option<u8>) + 'static) -> Result<()> {
+        self.read_inbox("window.streamPlayerInboxBadges?.()", notify)
+    }
+
+    fn read_inbox<T: serde::de::DeserializeOwned + 'static>(
+        &self,
+        script: &str,
+        notify: impl Fn(Option<T>) + 'static,
+    ) -> Result<()> {
+        let browser = self.controller.borrow();
+        let Some(controller) = browser.as_ref() else {
+            notify(None);
+            return Ok(());
+        };
+        let callback =
+            webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
+                notify(
+                    status
+                        .ok()
+                        .and_then(|()| serde_json::from_str::<T>(&value).ok()),
+                );
+                Ok(())
+            }));
+        unsafe {
+            controller
+                .CoreWebView2()?
+                .ExecuteScript(&HSTRING::from(script), &callback)?;
+        }
+        Ok(())
+    }
+
+    pub fn inbox_action(&self, script: &'static str) -> Result<()> {
+        if let Some(ctrl) = self.controller.borrow().as_ref() {
+            unsafe {
+                ctrl.CoreWebView2()?
+                    .ExecuteScript(&HSTRING::from(script), None)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn open_telegram(
@@ -260,6 +327,7 @@ impl AccountView {
             purpose,
             last_navigation: Cell::new(None),
             auto_retried: Cell::new(false),
+            inbox_scale: Cell::new(100.),
             notify: Box::new(notify),
             _lease: lease,
             _apartment: Apartment::new()?,
@@ -346,9 +414,16 @@ impl AccountView {
         self.controller.replace(Some(ctrl));
         self.resize()?;
         configure_view(&view)?;
+        if matches!(self.purpose, Purpose::Inbox) {
+            if let Ok(view) = view.cast::<ICoreWebView2_8>() {
+                unsafe {
+                    view.SetIsMuted(true)?;
+                }
+            }
+        }
         #[cfg(test)]
-        if matches!(self.purpose, Purpose::Recommendations) {
-            recommendations::tests::attach_fixture(&view)?;
+        if matches!(self.purpose, Purpose::Recommendations | Purpose::Inbox) {
+            recommendations::tests::attach_fixture(&view, self.purpose.start_url().unwrap())?;
         }
         let mut token = 0;
         let owner = Rc::downgrade(self);
@@ -464,7 +539,7 @@ impl AccountView {
                     args.WebErrorStatus(&mut error)?;
                 }
                 let mut http_status = 0;
-                if matches!(&host.purpose, Purpose::Telegram(_)) {
+                if matches!(&host.purpose, Purpose::Telegram(_) | Purpose::Inbox) {
                     if let Ok(detail) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
                         unsafe {
                             let _ = detail.HttpStatusCode(&mut http_status);
@@ -479,7 +554,12 @@ impl AccountView {
                         (host.notify)(Err(error));
                     }
                 } else if http_status >= 400 {
-                    (host.notify)(Err(anyhow::anyhow!("Telegram HTTP {http_status}")));
+                    let site = if matches!(host.purpose, Purpose::Inbox) {
+                        "Twitch"
+                    } else {
+                        "Telegram"
+                    };
+                    (host.notify)(Err(anyhow::anyhow!("{site} HTTP {http_status}")));
                 } else if success.as_bool() {
                     if let Purpose::TelegramReader(reader) = &host.purpose {
                         reader.request(reader.start_cursor);
@@ -510,6 +590,33 @@ impl AccountView {
             view.add_NavigationCompleted(&finished, &mut token)?;
         }
         if let Some(url) = self.purpose.start_url() {
+            if matches!(self.purpose, Purpose::Inbox) {
+                let url = HSTRING::from(url);
+                let owner = Rc::downgrade(self);
+                let registered = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                    Box::new(move |status, _| {
+                        if let Some(host) = owner.upgrade() {
+                            let result = status.and_then(|_| {
+                                if let Some(ctrl) = host.controller.borrow().as_ref() {
+                                    unsafe { ctrl.CoreWebView2()?.Navigate(&url)? };
+                                }
+                                Ok(())
+                            });
+                            if let Err(error) = result {
+                                (host.notify)(Err(error.into()));
+                            }
+                        }
+                        Ok(())
+                    }),
+                );
+                unsafe {
+                    view.AddScriptToExecuteOnDocumentCreated(
+                        &HSTRING::from(include_str!("../../assets/embed/twitch-inbox-surface.js")),
+                        &registered,
+                    )?;
+                }
+                return Ok(());
+            }
             unsafe {
                 view.Navigate(&HSTRING::from(url))?;
             }
@@ -554,6 +661,18 @@ impl AccountView {
             let mut rect = RECT::default();
             unsafe {
                 GetClientRect(self.parent, &mut rect)?;
+                if matches!(self.purpose, Purpose::Inbox) {
+                    // Keep Twitch's desktop navigation while clipping the view
+                    // to the actual panel in the parent window.
+                    let width = rect.right.max(1);
+                    rect.right = width.saturating_mul(3).max(1850);
+                    let percent = 100. * width as f32 / rect.right as f32;
+                    self.inbox_scale.set(percent);
+                    ctrl.CoreWebView2()?.ExecuteScript(
+                        &HSTRING::from(format!("window.streamPlayerResizeInbox?.({percent})")),
+                        None,
+                    )?;
+                }
                 ctrl.SetBounds(rect)?;
                 ctrl.NotifyParentWindowPositionChanged()?;
                 ctrl.SetIsVisible(self.parent_visible())?;
@@ -572,6 +691,12 @@ impl AccountView {
         }
         let Ok(url) = Url::parse(uri) else { return };
         if !is_web_link(&url) {
+            return;
+        }
+        if matches!(self.purpose, Purpose::Inbox)
+            && url.host_str() == Some("www.twitch.tv")
+            && url.path().starts_with("/settings")
+        {
             return;
         }
         if let Purpose::TelegramReader(reader) = &self.purpose {

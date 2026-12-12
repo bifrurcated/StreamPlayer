@@ -237,7 +237,14 @@ pub(super) mod tests {
         static FIXTURE: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
     }
 
-    pub(in crate::web_player::account) fn attach_fixture(view: &ICoreWebView2) -> Result<()> {
+    pub(in crate::web_player::account) fn set_fixture(html: &'static str) {
+        FIXTURE.set(Some(html.as_bytes()));
+    }
+
+    pub(in crate::web_player::account) fn attach_fixture(
+        view: &ICoreWebView2,
+        url: &str,
+    ) -> Result<()> {
         let Some(html) = FIXTURE.take() else {
             return Ok(());
         };
@@ -259,7 +266,7 @@ pub(super) mod tests {
                 Ok(())
             }));
             view.AddWebResourceRequestedFilter(
-                &HSTRING::from(TWITCH_HOME),
+                &HSTRING::from(url),
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
             )?;
             view.add_WebResourceRequested(&respond, &mut 0)?;

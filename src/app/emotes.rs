@@ -70,9 +70,10 @@ impl EmoteCatalog {
             .find_map(|set| self.sets.get(&set)?.items.get(code))
     }
 
-    pub(super) fn web_items(&self) -> Vec<(&str, &str, &str, bool, bool)> {
+    pub(super) fn web_items(&self, include_channel: bool) -> Vec<(&str, &str, &str, bool, bool)> {
         [true, false]
             .into_iter()
+            .filter(|&channel| include_channel || !channel)
             .flat_map(|channel| {
                 Provider::COMMUNITY.into_iter().flat_map(move |provider| {
                     let set = provider.sets()[usize::from(channel)];
